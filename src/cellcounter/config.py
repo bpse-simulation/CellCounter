@@ -70,6 +70,24 @@ class Settings:
         Path(path).write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+@dataclass
+class TrainSettings:
+    """再学習（cellcounter train）の設定。既定値は cpsam のファインチューニングで使う値。"""
+    train_dir: str = ""           # collect-train で作った学習用フォルダ（train/ と test/ がある）
+    model_name: str = ""          # できるモデルの名前
+    base_model: str = "cpsam"     # 学習の出発点（パス、~/.cellpose/models の名前、または cpsam）
+    n_epochs: int = 100
+    learning_rate: float = 1e-5
+    weight_decay: float = 0.1
+    train_batch_size: int = 1
+    min_train_masks: int = 1      # マスクがこれより少ない画像は学習に使わない
+    use_gpu: bool = True
+    install: bool = True          # できたモデルを ~/.cellpose/models にコピーし、名前だけで使えるようにする
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 def user_config_path() -> Path | None:
     """GUI の前回設定の保存先。
 

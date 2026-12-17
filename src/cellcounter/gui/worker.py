@@ -30,6 +30,54 @@ def env_check_entry(queue):
         queue.put(("env", {"info": {"error": traceback.format_exc(), "cellpose_import_ok": False}}))
 
 
+def train_task_entry(task, payload, queue, stop_event):
+    """「学習」タブの各作業（export / collect / train / evaluate）。
+
+    進み具合は ("log", {...}) で送り、評価の行は ("eval_row", {...})、終わったら ("task_done", {...})。
+    停止は stop_event（学習中の cellpose 子プロセスもまとめて止める）。
+    """
+    _ensure_std_streams()
+
+    def emit(kind, **data):
+        queue.put((kind, data))
+
+    log = lambda m: emit("log", message=m)  # noqa: E731
+    try:
+        import logging
+
+        from ..config import Settings, TrainSettings
+        from ..segmenter import CellposeSegmenter, LogForwarder
+        from .. import training
+
+        logging.getLogger("cellpose").addHandler(LogForwarder(log))
+        s = Settings.from_dict(payload.get("settings", {}))
+        factory = lambda st: CellposeSegmenter(st, log)  # noqa: E731
+        if task == "export":
+            s.input_dir = payload["input_dir"]
+            res = training.export_training(s, payload["out_dir"], payload["max_images"], factory, log)
+            result = {"written": len(res["written"]), "kept": len(res["kept"]), "out": str(res["out"])}
+        elif task == "collect":
+            res = training.collect_training(payload["dirs"], payload["out_dir"], payload["test_fraction"], log)
+            result = {k: (str(v) if k == "out" else v) for k, v in res.items()}
+        elif task == "train":
+            ts = TrainSettings(**payload["train_settings"])
+            model = training.run_training(ts, log, should_stop=stop_event.is_set)
+            result = {"model": str(model), "name": ts.model_name}
+        elif task == "evaluate":
+            res = training.evaluate_models(payload["test_dir"], payload["models"], s, factory,
+                                           log=log, on_row=lambda r: emit("eval_row", row=r),
+                                           should_stop=stop_event.is_set)
+            result = {"summaries": res["summaries"], "out_dir": str(res["out_dir"]),
+                      "skipped": res["skipped"], "status": res["status"]}
+        else:
+            raise ValueError(f"unknown task: {task}")
+        emit("task_done", task=task, result=result)
+    except Exception as e:
+        emit("task_error", task=task, message=f"{e}", detail=traceback.format_exc())
+    finally:
+        emit("exit")
+
+
 def batch_entry(settings_dict, env_info, queue, stop_event):
     _ensure_std_streams()
 

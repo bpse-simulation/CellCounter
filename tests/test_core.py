@@ -112,6 +112,7 @@ def test_unicode_paths_and_rgba():
         img = read_image(p)
         assert img.shape == (20, 30, 3) and img[0, 0, 0] == 200 and img[0, 0, 2] == 0
         write_png(folder / "x_overlay.png", img)
+        write_png(folder / "画像1_flows.png", img)  # Cellpose の学習が作るファイル
         assert [f.name for f in list_images(folder)] == ["画像1.png"]  # 出力ファイルは除外
 
 
@@ -264,6 +265,330 @@ def test_cli_options():
     a = _build_parser().parse_args(["run", "in", "--norm-percentile", "2", "98", "--niter", "1500"])
     s = _settings_from_args(a)
     assert (s.norm_percentile_low, s.norm_percentile_high, s.niter) == (2.0, 98.0, 1500)
+
+
+# ---------------------------------------------------------------- 再学習
+def _no_cellpose():
+    """cellpose を import できない状態にする（実環境に cellpose があっても同じ結果になるように）。"""
+    saved = sys.modules.get("cellpose")
+    sys.modules["cellpose"] = None
+    return saved
+
+
+def _restore_cellpose(saved):
+    if saved is None:
+        sys.modules.pop("cellpose", None)
+    else:
+        sys.modules["cellpose"] = saved
+
+
+def test_export_train_writes_prefill_and_protects_confirmed():
+    import tifffile
+
+    from cellcounter.training import HOWTO_FILE, INFO_FILE, PREFILL_KEY, export_training, is_prefill
+
+    with tempfile.TemporaryDirectory() as d:
+        src, out = Path(d) / "画像", Path(d) / "書き出し"
+        src.mkdir()
+        for i in range(5):
+            tifffile.imwrite(str(src / f"img{i}.tif"), synthetic_image())
+        res = export_training(Settings(input_dir=str(src)), out, max_images=3,
+                              segmenter_factory=lambda st: StubSegmenter(), log=lambda m: None)
+        assert res["written"] == ["img0.tif", "img2.tif", "img4.tif"]  # 等間隔に 3 枚
+        assert (out / HOWTO_FILE).exists() and (out / INFO_FILE).exists()
+        seg = out / "img0_seg.npy"
+        dat = np.load(str(seg), allow_pickle=True).item()
+        assert dat[PREFILL_KEY] and dat["masks"].max() == 4 and dat["masks"].dtype == np.uint16
+        assert dat["filename"] == str((out / "img0.tif").resolve()) and (out / "img0.tif").exists()
+        assert dat["outlines"].max() == 4 and dat["outlines"].sum() < dat["masks"].sum()
+        assert is_prefill(seg)
+
+        # Cellpose の GUI で保存した（目印が消えた）ことにする → もう一度書き出しても上書きしない
+        dat.pop(PREFILL_KEY)
+        dat["masks"][:] = 0
+        np.save(str(seg), dat, allow_pickle=True)
+        assert not is_prefill(seg)
+        res = export_training(Settings(input_dir=str(src)), out, max_images=3,
+                              segmenter_factory=lambda st: StubSegmenter(), log=lambda m: None)
+        assert res["kept"] == ["img0.tif"] and "img0.tif" not in res["written"]
+        assert np.load(str(seg), allow_pickle=True).item()["masks"].max() == 0
+
+
+def test_assign_sets_deterministic():
+    from cellcounter.training import assign_sets
+
+    names = [f"img{i:02d}" for i in range(30)]
+    a = assign_sets(names, 0.2)
+    assert a == assign_sets(list(reversed(names)), 0.2)  # 順番によらず同じ
+    n_test = sum(v == "test" for v in a.values())
+    assert 1 <= n_test < 30
+    assert set(assign_sets(["x", "y"], 0.2).values()) == {"train", "test"}  # 2 枚なら 1 枚ずつ
+    assert assign_sets(["x"], 0.5) == {"x": "train"}                          # 1 枚なら train
+    assert set(assign_sets(names, 0).values()) == {"train"}                    # 0 なら全部 train
+
+
+def test_collect_train_uses_only_saved():
+    import tifffile
+
+    from cellcounter.training import PREFILL_KEY, TRAIN_SET_FILE, collect_training, write_seg_npy
+
+    with tempfile.TemporaryDirectory() as d:
+        exp, out = Path(d) / "exp", Path(d) / "train set"
+        exp.mkdir()
+        masks = np.zeros((20, 20), np.int32)
+        masks[2:6, 2:6] = 7      # ラベル番号が飛んでいても 1.. に振り直す
+        masks[10:15, 10:15] = 9
+        for i in range(6):
+            tifffile.imwrite(str(exp / f"s{i}.tif"), np.zeros((20, 20), np.uint16))
+            write_seg_npy(exp / f"s{i}_seg.npy", masks, exp / f"s{i}.tif")
+        for i in range(4):  # 4 枚だけ「GUI で保存」
+            p = exp / f"s{i}_seg.npy"
+            dat = np.load(str(p), allow_pickle=True).item()
+            dat.pop(PREFILL_KEY)
+            np.save(str(p), dat, allow_pickle=True)
+        np.save(str(exp / "orphan_seg.npy"), {"masks": masks}, allow_pickle=True)  # 画像がない
+
+        res = collect_training([exp], out, test_fraction=0.25, log=lambda m: None)
+        assert res["n_train"] + res["n_test"] == 4 and res["n_test"] >= 1
+        assert res["n_prefill"] == 2 and res["missing_image"] == ["orphan_seg.npy"]
+        files = sorted(p.name for p in (out / "train").glob("*")) + sorted(p.name for p in (out / "test").glob("*"))
+        assert len(files) == 8 and all(not f.startswith(("s4", "s5")) for f in files)
+        m = tifffile.imread(str(next((out / "train").glob("*_masks.tif"))))
+        assert m.dtype == np.uint16 and set(np.unique(m)) == {0, 1, 2}
+        assert (out / TRAIN_SET_FILE).exists()
+
+        # もう一度実行しても同じ振り分け
+        before = {p.name for p in (out / "test").glob("*")}
+        collect_training([exp], out, test_fraction=0.25, log=lambda m: None)
+        assert {p.name for p in (out / "test").glob("*")} == before
+
+
+def test_collect_train_without_saved_images_fails():
+    import tifffile
+
+    from cellcounter.training import collect_training, write_seg_npy
+
+    with tempfile.TemporaryDirectory() as d:
+        exp = Path(d)
+        tifffile.imwrite(str(exp / "a.tif"), np.zeros((8, 8), np.uint16))
+        write_seg_npy(exp / "a_seg.npy", np.ones((8, 8), int), exp / "a.tif")
+        try:
+            collect_training([exp], exp / "out", log=lambda m: None)
+        except ValueError as e:
+            assert "下書きのまま 1 枚" in str(e)
+        else:
+            raise AssertionError("下書きだけなら失敗するはず")
+
+
+def test_train_command_and_checks():
+    import tifffile
+
+    from cellcounter.config import TrainSettings
+    from cellcounter.training import check_train_settings, run_training, train_command
+
+    with tempfile.TemporaryDirectory() as d:
+        root, models = Path(d) / "set", Path(d) / "models"
+        (root / "train").mkdir(parents=True)
+        (root / "test").mkdir()
+        models.mkdir()
+        tifffile.imwrite(str(root / "train" / "a_masks.tif"), np.ones((4, 4), np.uint16))
+        ts = TrainSettings(train_dir=str(root), model_name="mymodel", n_epochs=3)
+        cmd = train_command(ts, "cpsam", python="python")
+        assert cmd[:4] == ["python", "-m", "cellpose", "--train"] and "--use_gpu" in cmd
+        assert "--test_dir" not in cmd  # test に正解がなければ付けない
+        assert cmd[cmd.index("--n_epochs") + 1] == "3" and cmd[cmd.index("--model_name_out") + 1] == "mymodel"
+        assert cmd[cmd.index("--pretrained_model") + 1] == "cpsam" and cmd[cmd.index("--mask_filter") + 1] == "_masks"
+        tifffile.imwrite(str(root / "test" / "b_masks.tif"), np.ones((4, 4), np.uint16))
+        ts.use_gpu = False
+        cmd = train_command(ts, "cpsam")
+        assert "--test_dir" in cmd and "--use_gpu" not in cmd
+
+        for bad in ("", "my model", "a/b"):
+            try:
+                check_train_settings(TrainSettings(train_dir=str(root), model_name=bad), models)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(bad)
+        (models / "exists").write_bytes(b"x")  # 同名のモデルは上書きしない
+        try:
+            check_train_settings(TrainSettings(train_dir=str(root), model_name="exists"), models)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("同名モデル")
+
+        # 学習（子プロセス）をスタブにして、できたモデルのコピーまで
+        def fake_runner(cmd, log, should_stop):
+            out = root / "train" / "models"
+            out.mkdir(exist_ok=True)
+            (out / cmd[cmd.index("--model_name_out") + 1]).write_bytes(b"weights")
+            return 0
+
+        logs = []
+        model = run_training(ts, log=logs.append, runner=fake_runner, models_dir=models, gpu_available=True)
+        assert model == models / "mymodel" and model.read_bytes() == b"weights"
+        assert json.loads((root / "train_mymodel.json").read_text(encoding="utf-8"))["status"] == "completed"
+        assert any("CPU で学習" in m for m in logs)  # ts.use_gpu = False にしたので警告が出る
+
+
+def test_train_warnings():
+    import tifffile
+
+    from cellcounter.config import TrainSettings
+    from cellcounter.training import train_warnings
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "train").mkdir()
+        (root / "test").mkdir()
+        ts = TrainSettings(train_dir=str(root), model_name="m")
+        for i in range(3):
+            tifffile.imwrite(str(root / "train" / f"a{i}_masks.tif"), np.ones((4, 4), np.uint16))
+        w = train_warnings(ts, gpu_available=False)
+        assert len(w) == 3  # GPU なし・10 枚未満・テスト 0 枚
+        assert "GPU が使えない" in w[0] and "3 枚" in w[1] and "テスト用の画像が 0 枚" in w[2]
+        for i in range(3, 12):
+            tifffile.imwrite(str(root / "train" / f"a{i}_masks.tif"), np.ones((4, 4), np.uint16))
+        tifffile.imwrite(str(root / "test" / "b_masks.tif"), np.ones((4, 4), np.uint16))
+        assert train_warnings(ts, gpu_available=True) == []
+        ts.use_gpu = False
+        assert "GPU を使わない設定" in train_warnings(ts, gpu_available=True)[0]
+
+
+def _eval_folder(d: Path) -> Path:
+    """正解付きフォルダ：a は _masks.tif、b は Cellpose で保存した _seg.npy、c は下書き（対象外）、e は正解なし。"""
+    import tifffile
+
+    from cellcounter.training import PREFILL_KEY
+
+    test = d / "正解付き"
+    test.mkdir()
+    for name, centers in (("a", ((100, 120), (150, 60))), ("b", ((60, 60),)), ("c", ((60, 60),)),
+                          ("e", ((60, 60),))):
+        img = synthetic_image(centers=centers)
+        tifffile.imwrite(str(test / f"{name}.tif"), img)
+        truth, _ = ndi.label(img > img.mean() * 1.5)
+        if name == "a":
+            tifffile.imwrite(str(test / "a_masks.tif"), truth.astype(np.uint16))
+        elif name == "b":
+            np.save(str(test / "b_seg.npy"), {"masks": truth.astype(np.uint16)}, allow_pickle=True)
+        elif name == "c":
+            np.save(str(test / "c_seg.npy"), {"masks": truth.astype(np.uint16), PREFILL_KEY: True}, allow_pickle=True)
+    return test
+
+
+def test_evaluate_models_counts_only():
+    from cellcounter.training import EVAL_DIR, EVAL_HEADER, evaluate_models
+
+    class Over(StubSegmenter):  # 余分なマスクを 1 つ足すモデル
+        def segment(self, image):
+            m, f = super().segment(image)
+            m[-3:, :3] = m.max() + 1
+            return m, f
+
+    with tempfile.TemporaryDirectory() as d:
+        test = _eval_folder(Path(d))
+        got = []
+        res = evaluate_models(test, ["good", "over"], log=lambda m: None, on_row=got.append,
+                              segmenter_factory=lambda st: StubSegmenter() if st.model_path == "good" else Over())
+        assert res["status"] == "completed" and sorted(res["skipped"]) == ["c.tif", "e.tif"]
+        by = {s["Model"]: s for s in res["summaries"]}
+        assert by["good"]["Images"] == 2 and by["good"]["TrueTotal"] == 3 and by["good"]["Diff"] == 0
+        assert by["over"]["PredTotal"] == 5 and by["over"]["Diff"] == 2 and by["over"]["Diff_pct"] == 66.7
+        assert by["over"]["MeanAbsDiff_pct"] == 75.0  # (1/2 + 1/1) / 2
+        assert len(got) == 4 and got[0]["Model"] == "good"
+        out = test / EVAL_DIR
+        rows = list(csv.DictReader(open(out / "evaluation.csv", encoding="utf-8-sig")))
+        assert len(rows) == 4 and list(rows[0].keys()) == EVAL_HEADER  # 個数だけ（AP などはない）
+        assert (out / "evaluation_summary.csv").exists()
+        assert {p.name for p in out.glob("*.png")} == {
+            "a__truth.png", "b__truth.png", "a__good.png", "b__good.png", "a__over.png", "b__over.png"}
+
+        # 1 つ目の画像のあとで停止 → そこまでの結果を保存
+        n = {"r": 0}
+        res = evaluate_models(test, ["good"], log=lambda m: None, on_row=lambda r: n.__setitem__("r", n["r"] + 1),
+                              should_stop=lambda: n["r"] >= 1, segmenter_factory=lambda st: StubSegmenter(),
+                              save_overlay=False)
+        assert res["status"] == "cancelled" and res["summaries"][0]["Images"] == 1
+
+
+def test_evaluate_without_truth_fails():
+    import tifffile
+
+    from cellcounter.training import evaluate_models
+
+    with tempfile.TemporaryDirectory() as d:
+        tifffile.imwrite(str(Path(d) / "x.tif"), synthetic_image())
+        try:
+            evaluate_models(d, [""], segmenter_factory=lambda st: StubSegmenter(), log=lambda m: None)
+        except FileNotFoundError as e:
+            assert "正解のある画像がありません" in str(e)
+        else:
+            raise AssertionError("正解がなければ失敗するはず")
+
+
+def test_saved_seg_is_unconfirmed_and_not_collected():
+    """「_seg.npy を保存」の出力は未確認の目印付き → そのままでは学習に入らない。"""
+    import shutil
+
+    import tifffile
+
+    from cellcounter.training import collect_training, is_prefill
+
+    saved = _no_cellpose()  # 簡易形式で保存する経路
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d)
+            tifffile.imwrite(str(src / "a.tif"), synthetic_image())
+            run_batch(Settings(input_dir=str(src), save_seg=True), lambda k, **kw: None,
+                      segmenter_factory=lambda st: StubSegmenter())
+            seg = src / "results" / "a_seg.npy"
+            assert is_prefill(seg)
+            shutil.copyfile(src / "a.tif", src / "results" / "a.tif")  # 画像が隣にあっても
+            try:
+                collect_training([src / "results"], src / "set", log=lambda m: None)
+            except ValueError as e:
+                assert "下書きのまま 1 枚" in str(e)
+            else:
+                raise AssertionError("未確認の _seg.npy は学習に使わないはず")
+    finally:
+        _restore_cellpose(saved)
+
+
+def test_resolve_model():
+    from cellcounter.segmenter import resolve_model
+
+    with tempfile.TemporaryDirectory() as d:
+        models = Path(d) / "models"
+        models.mkdir()
+        (models / "mymodel").write_bytes(b"x")
+        f = Path(d) / "直接指定"
+        f.write_bytes(b"x")
+        assert resolve_model("", models) == ""
+        assert resolve_model(str(f), models) == str(f)                  # 存在するファイル
+        assert resolve_model(f'"{f}"', models) == str(f)                # 前後の " は取る
+        assert resolve_model("mymodel", models) == str(models / "mymodel")  # ~/.cellpose/models の名前
+        assert resolve_model("cpsam", models) == "cpsam"                # 組み込み
+        try:
+            resolve_model("nothing", models)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("存在しないモデル")
+
+
+def test_cli_train_options():
+    from cellcounter.cli import _build_parser, _train_settings_from_args
+
+    a = _build_parser().parse_args(["train", "set", "--name", "m1", "--epochs", "5", "--cpu", "--no-install"])
+    ts = _train_settings_from_args(a)
+    assert (ts.model_name, ts.n_epochs, ts.use_gpu, ts.install, ts.base_model) == ("m1", 5, False, False, "cpsam")
+    assert ts.learning_rate == 1e-5 and ts.weight_decay == 0.1
+    a = _build_parser().parse_args(["evaluate", "t", "--model", "m1", "--compare", "cpsam"])
+    assert (a.model, a.compare) == ("m1", "cpsam")
+    a = _build_parser().parse_args(["evaluate", "t"])
+    assert (a.model, a.compare) == ("", None)
 
 
 if __name__ == "__main__":

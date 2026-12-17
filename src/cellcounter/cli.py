@@ -1,4 +1,4 @@
-"""コマンドライン:  cellcounter run / info / gui"""
+"""コマンドライン:  cellcounter run / info / gui / export-train / collect-train / train / evaluate"""
 from __future__ import annotations
 
 import argparse
@@ -37,7 +37,126 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--save-masks", action="store_true")
     r.add_argument("--save-seg", action="store_true")
     r.add_argument("--pixel-size", type=float, dest="pixel_size_um", help="µm/px")
+
+    # ---- 再学習（README「再学習モデルの作り方」）
+    e = sub.add_parser("export-train", help="再学習用に、画像と今のモデルの結果（下書きの _seg.npy）を書き出す")
+    e.add_argument("input_dir", help="画像フォルダ")
+    e.add_argument("output_dir", help="書き出し先（Cellpose の GUI で直すフォルダ）")
+    e.add_argument("--config", help="推論の設定 JSON（解析結果の settings.json も可）")
+    e.add_argument("--model", dest="model_path", help="下書きを作るモデル（省略すると cpsam）")
+    e.add_argument("--cpu", action="store_true", help="GPU を使わない")
+    e.add_argument("--diameter", type=float)
+    e.add_argument("--max-images", type=int, default=20, help="書き出す最大枚数（等間隔に選ぶ。0 = 全部。既定 20）")
+
+    c = sub.add_parser("collect-train", help="Cellpose の GUI で直して保存した画像を集めて学習用フォルダを作る")
+    c.add_argument("dirs", nargs="+", help="export-train の書き出し先（複数可）")
+    c.add_argument("--out", required=True, help="学習用フォルダ（train/ と test/ を作る）")
+    c.add_argument("--test-fraction", type=float, default=0.2, help="test に回す割合（既定 0.2）")
+
+    t = sub.add_parser("train", help="学習用フォルダで Cellpose を再学習する（python -m cellpose --train）")
+    t.add_argument("train_dir", help="collect-train で作った学習用フォルダ")
+    t.add_argument("--name", required=True, dest="model_name", help="できるモデルの名前")
+    t.add_argument("--base-model", help="学習の出発点（既定 cpsam。export-train で使ったモデルを指定することも可）")
+    t.add_argument("--epochs", type=int, dest="n_epochs", help="エポック数（既定 100）")
+    t.add_argument("--learning-rate", type=float, help="学習率（既定 1e-5）")
+    t.add_argument("--weight-decay", type=float, help="既定 0.1")
+    t.add_argument("--batch-size", type=int, dest="train_batch_size", help="既定 1")
+    t.add_argument("--min-train-masks", type=int, help="マスクがこれより少ない画像は使わない（既定 1）")
+    t.add_argument("--cpu", action="store_true", help="GPU を使わない（非常に遅い）")
+    t.add_argument("--no-install", action="store_true",
+                   help="できたモデルを ~/.cellpose/models にコピーしない")
+    t.add_argument("--dry-run", action="store_true", help="学習のコマンドを表示するだけ")
+
+    v = sub.add_parser("evaluate", help="正解付きの画像をモデルで数え、正解の個数と比べる")
+    v.add_argument("test_dir", help="画像と正解（Cellpose で保存した <名前>_seg.npy か <名前>_masks.tif）があるフォルダ")
+    v.add_argument("--model", default="", help="評価するモデル（省略すると cpsam）")
+    v.add_argument("--compare", help="比較用のモデル（任意。例: cpsam）")
+    v.add_argument("--config", help="推論の設定 JSON（解析結果の settings.json も可）")
+    v.add_argument("--cpu", action="store_true")
+    v.add_argument("--out", help="結果の保存先フォルダ（既定 <test_dir>/evaluation）")
+    v.add_argument("--no-overlay", action="store_true", help="輪郭の重ね画像を保存しない")
     return p
+
+
+def _train_settings_from_args(a):
+    from .config import TrainSettings
+
+    ts = TrainSettings(train_dir=a.train_dir, model_name=a.model_name)
+    for k in ("base_model", "n_epochs", "learning_rate", "weight_decay", "train_batch_size", "min_train_masks"):
+        v = getattr(a, k)
+        if v is not None:
+            setattr(ts, k, v)
+    ts.use_gpu = not a.cpu
+    ts.install = not a.no_install
+    return ts
+
+
+def _cmd_export_train(a) -> int:
+    from .training import export_training
+
+    s = Settings.load(Path(a.config)) if a.config else Settings()
+    s.input_dir = a.input_dir
+    if a.model_path is not None:
+        s.model_path = a.model_path
+    if a.diameter is not None:
+        s.diameter = a.diameter
+    if a.cpu:
+        s.use_gpu = False
+    res = export_training(s, a.output_dir, a.max_images)
+    print(f"\n{len(res['written'])} 枚を書き出しました: {res['out']}")
+    if res["kept"]:
+        print(f"  確認済みのため上書きしなかった画像: {', '.join(res['kept'])}")
+    print("次に Cellpose の GUI（python -m cellpose）で開いて直し、Ctrl+S で保存してください（手順は HOWTO.txt）")
+    return 0
+
+
+def _cmd_collect_train(a) -> int:
+    from .training import collect_training
+
+    res = collect_training(a.dirs, a.out, a.test_fraction)
+    print(f"学習用 {res['n_train']} 枚、テスト用 {res['n_test']} 枚を集めました: {res['out']}")
+    if res["n_prefill"]:
+        print(f"  まだ保存していない（下書きのままの）画像 {res['n_prefill']} 枚は使いません")
+    if res["missing_image"]:
+        print(f"  画像が見つからない _seg.npy: {', '.join(res['missing_image'])}")
+    if res["no_masks"]:
+        print(f"  マスクが 1 つもない画像（学習では使われません）: {', '.join(res['no_masks'])}")
+    base = f" --base-model {res['base_model']}" if res["base_model"] and res["base_model"] != "cpsam" else ""
+    print(f"\n次のコマンドで学習します:\n  cellcounter train \"{res['out']}\" --name <モデル名>{base}")
+    return 0
+
+
+def _cmd_train(a) -> int:
+    import subprocess
+
+    from .training import run_training, train_command
+
+    ts = _train_settings_from_args(a)
+    if a.dry_run:
+        print(subprocess.list2cmdline(train_command(ts)))
+        return 0
+    model = run_training(ts, log=lambda m: print(m, flush=True))
+    print(f"\n完了: {model}")
+    print(f"評価: cellcounter evaluate \"{Path(ts.train_dir) / 'test'}\" --model {ts.model_name} --compare {ts.base_model}")
+    return 0
+
+
+def _cmd_evaluate(a) -> int:
+    from .training import evaluate_models
+
+    s = Settings.load(Path(a.config)) if a.config else Settings()
+    if a.cpu:
+        s.use_gpu = False
+    models = [a.model] + ([a.compare] if a.compare is not None else [])
+    res = evaluate_models(a.test_dir, models, s, out_dir=a.out, save_overlay=not a.no_overlay,
+                          log=lambda m: print(m, flush=True))
+    print("\n合計（差 = モデル − 正解）")
+    for r in res["summaries"]:
+        pct = f"{r['Diff_pct']:+.1f}%" if r["Diff_pct"] != "" else "-"
+        print(f"  {r['Model']}: {r['Images']} 枚, 正解 {r['TrueTotal']} 個 / モデル {r['PredTotal']} 個"
+              f"（差 {r['Diff']:+d} 個, {pct}）, {r['Seconds']} 秒")
+    print(f"結果: {res['out_dir']}（evaluation.csv, evaluation_summary.csv, 輪郭の重ね画像）")
+    return 0
 
 
 def _settings_from_args(a) -> Settings:
@@ -83,6 +202,18 @@ def main(argv=None) -> int:
     if args.cmd == "info":
         print(json.dumps(environment_info(), ensure_ascii=False, indent=2))
         return 0
+
+    handlers = {"export-train": _cmd_export_train, "collect-train": _cmd_collect_train,
+                "train": _cmd_train, "evaluate": _cmd_evaluate}
+    if args.cmd in handlers:
+        try:
+            return handlers[args.cmd](args)
+        except KeyboardInterrupt:
+            print("\n中断しました")
+            return 130
+        except Exception as e:
+            print(f"エラー: {e}", file=sys.stderr)
+            return 1
 
     from .pipeline import run_batch
 

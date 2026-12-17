@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .. import __version__
@@ -122,6 +122,8 @@ class MainWindow(QMainWindow):
         fm = QFormLayout(g_model)
         self.ed_model, row_model = self._path_row(self._browse_model, clear=True)
         self.ed_model.setPlaceholderText("空欄 = Cellpose デフォルトモデル")
+        self.ed_model.setToolTip("モデルファイルのパス、または ~/.cellpose/models にあるモデルの名前"
+                                 "（cellcounter train で作ったモデルなど）")
         fm.addRow("モデル", row_model)
         self.cb_gpu = QCheckBox("GPU を使う")
         self.lb_device = QLabel("環境チェック中…")
@@ -198,7 +200,9 @@ class MainWindow(QMainWindow):
         self.cb_overlay = QCheckBox("輪郭オーバーレイ画像 (_overlay.png)")
         self.cb_table = QCheckBox("細胞ごとの計測 (cell_measurements.csv)")
         self.cb_masks = QCheckBox("マスク画像 (_cp_masks.png)")
-        self.cb_seg = QCheckBox("seg.npy（Cellpose GUI で開ける）")
+        self.cb_seg = QCheckBox("Cellpose で確認・修正できるファイル (_seg.npy)")
+        self.cb_seg.setToolTip("Cellpose の画面で結果の輪郭を確かめたり直したりするためのファイル。"
+                               "直していないファイルは「未確認」として、学習には使われません")
         for w in (self.cb_overlay, self.cb_table, self.cb_masks, self.cb_seg):
             go.addWidget(w)
         self.cmb_bg = QComboBox()
@@ -300,7 +304,14 @@ class MainWindow(QMainWindow):
         root.addLayout(body, 1)
         root.addLayout(bottom)
         self._bottom_layout, self._root_layout = bottom, root
-        self.setCentralWidget(central)
+
+        from .train_tab import TrainTab
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(central, "解析")
+        self.train_tab = TrainTab(self)
+        self.tabs.addTab(self.train_tab, "学習（モデルを作る・評価する）")
+        self.setCentralWidget(self.tabs)
 
     def _fit_window_to_settings(self):
         """左の設定パネルがスクロールなしで全部見える高さにする（画面に収まる範囲で）。
@@ -316,7 +327,7 @@ class MainWindow(QMainWindow):
                   + 2 * self._settings_scroll.frameWidth()
                   + root.spacing() + self._bottom_layout.sizeHint().height()
                   + m.top() + m.bottom()
-                  + 8)  # 余裕
+                  + self.tabs.tabBar().sizeHint().height() + 8)  # タブの見出し + 余裕
         width = 1280
         screen = self.screen() or QApplication.primaryScreen()
         if screen is None:
@@ -499,7 +510,7 @@ class MainWindow(QMainWindow):
             self.log("GPU が利用できないため CPU で実行します")
         self.lb_device.setText(info.get("device_name", ""))
         self.lb_device.setStyleSheet("color: green" if gpu else "color: gray")
-        self.btn_start.setEnabled(True)
+        self.btn_start.setEnabled(not self.train_tab.running)
         self.log("環境チェック完了")
 
     # ------------------------------------------------------------------ batch
@@ -514,9 +525,14 @@ class MainWindow(QMainWindow):
         if s.edge_filter and not s.edges:
             QMessageBox.warning(self, "CellCounter", "境界細胞除去の方向を 1 つ以上選んでください")
             return
-        if s.model_path and not Path(s.model_path).exists():
-            QMessageBox.warning(self, "CellCounter", f"モデルファイルが見つかりません:\n{s.model_path}")
-            return
+        if s.model_path:
+            from ..segmenter import resolve_model
+
+            try:
+                resolve_model(s.model_path)
+            except FileNotFoundError as e:
+                QMessageBox.warning(self, "CellCounter", str(e))
+                return
         if not self.cb_gpu.isEnabled():
             s.use_gpu = False
         self._save_user_settings()
@@ -562,7 +578,8 @@ class MainWindow(QMainWindow):
 
     def _set_running(self, running: bool):
         self.running = running
-        self.btn_start.setEnabled(not running and bool(self.env_info.get("cellpose_import_ok")))
+        train_busy = getattr(self, "train_tab", None) is not None and self.train_tab.running
+        self.btn_start.setEnabled(not running and not train_busy and bool(self.env_info.get("cellpose_import_ok")))
         self.btn_stop.setEnabled(running)
         self.btn_stop.setText("停止")
         self.btn_recheck.setEnabled(not running)
@@ -648,6 +665,12 @@ class MainWindow(QMainWindow):
         self.log_view.appendPlainText(f"{datetime.now():%H:%M:%S}  {msg}")
 
     def closeEvent(self, e):
+        if self.train_tab.running:
+            ans = QMessageBox.question(self, "CellCounter", "学習タブの処理が実行中です。中止して終了しますか？")
+            if ans != QMessageBox.StandardButton.Yes:
+                e.ignore()
+                return
+            self.train_tab.terminate()
         if self.running:
             ans = QMessageBox.question(self, "CellCounter", "解析中です。中止して終了しますか？")
             if ans != QMessageBox.StandardButton.Yes:

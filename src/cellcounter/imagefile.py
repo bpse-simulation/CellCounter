@@ -15,7 +15,7 @@ import tifffile
 IMAGE_EXTS = {".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp"}
 
 # 出力ファイルを入力と取り違えないための接尾辞
-OUTPUT_SUFFIXES = ("_overlay", "_cp_masks", "_masks", "_seg")
+OUTPUT_SUFFIXES = ("_overlay", "_cp_masks", "_masks", "_seg", "_flows")  # _flows は Cellpose の学習が作る
 
 
 def is_input_image(path: Path) -> bool:

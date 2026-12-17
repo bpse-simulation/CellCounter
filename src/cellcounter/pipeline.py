@@ -19,6 +19,7 @@ from . import __version__
 from .analysis import count_cells, make_overlay, measure_cells, relabel_sequential, split_edge_cells, to_gray
 from .config import Settings
 from .imagefile import list_images, read_image, write_label_image, write_png
+from .training import PREFILL_KEY
 
 Emit = Callable[..., None]
 
@@ -69,6 +70,10 @@ def _save_seg(out_dir: Path, src: Path, image, masks, flows, log) -> Path:
     "_seg.npy" を付ける。拡張子なしのパス（…/0.1_test）を渡すと ".1_test" が
     拡張子とみなされ 0_seg.npy になってしまう（旧版のバグ）。
     そのため拡張子付きのファイル名（…/0.1_test.tif）を渡し、保存先も検証する。
+
+    モデルの答えそのものなので「未確認」の目印（PREFILL_KEY）を付ける。Cellpose の GUI で開いて
+    直し、保存すると目印は消える。こうして、直していない結果が学習（collect-train）に正解として
+    混ざらないようにする。
     """
     target = seg_path(out_dir, src)
     try:
@@ -80,10 +85,11 @@ def _save_seg(out_dir: Path, src: Path, image, masks, flows, log) -> Path:
         # Cellpose GUI が元画像を見つけられるよう、filename を入力画像のパスにする
         dat = np.load(str(target), allow_pickle=True).item()
         dat["filename"] = str(src)
+        dat[PREFILL_KEY] = True
         np.save(str(target), dat, allow_pickle=True)
     except Exception as e:  # バージョン差異などで失敗したら最低限の内容で保存
         log(f"  seg.npy を簡易形式で保存します（{e!r}）")
-        np.save(str(target), {"masks": masks, "filename": str(src)}, allow_pickle=True)
+        np.save(str(target), {"masks": masks, "filename": str(src), PREFILL_KEY: True}, allow_pickle=True)
     return target
 
 

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import platform
 import sys
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from typing import Callable, Protocol
 
 import numpy as np
@@ -92,6 +94,41 @@ def build_eval_kwargs(settings, accepted: set[str]) -> dict:
     return {k: v for k, v in params.items() if k in accepted}
 
 
+# Cellpose が名前だけで読み込める組み込みモデル（初回はダウンロードされる）
+BUILTIN_MODELS = {"cpsam", "cpsam_v2", "cpdino", "cpdino-vitb"}
+
+
+def cellpose_models_dir() -> Path:
+    """Cellpose がモデルを置くフォルダ（環境変数 CELLPOSE_LOCAL_MODELS_PATH があればそこ）。"""
+    env = os.environ.get("CELLPOSE_LOCAL_MODELS_PATH")
+    return Path(env) if env else Path.home() / ".cellpose" / "models"
+
+
+def resolve_model(model: str, models_dir: Path | None = None) -> str:
+    """モデル指定をフルパス（または組み込みモデル名）にする。
+
+    1. 空欄 → ""（Cellpose の既定モデル）
+    2. 存在するファイル → そのまま
+    3. ~/.cellpose/models/<名前> が存在 → そのフルパス（再学習したモデルを名前だけで指定できる）
+    4. 組み込みモデル名（cpsam など） → そのまま Cellpose に渡す
+    それ以外は FileNotFoundError。
+    """
+    model = (model or "").strip().strip('"')
+    if not model:
+        return ""
+    p = Path(model).expanduser()
+    if p.is_file():
+        return str(p)
+    d = models_dir or cellpose_models_dir()
+    if (d / model).is_file():
+        return str(d / model)
+    if model in BUILTIN_MODELS:
+        return model
+    raise FileNotFoundError(
+        f"モデルが見つかりません: {model}\n"
+        f"（ファイルのパス、{d} にあるモデルの名前、または {', '.join(sorted(BUILTIN_MODELS))} を指定してください）")
+
+
 class CellposeSegmenter:
     def __init__(self, settings, log: Callable[[str], None] = print):
         from cellpose import models
@@ -102,8 +139,8 @@ class CellposeSegmenter:
 
         kwargs = {"gpu": gpu}
         if settings.model_path:
-            kwargs["pretrained_model"] = settings.model_path
-            self.model_name = settings.model_path
+            kwargs["pretrained_model"] = resolve_model(settings.model_path)
+            self.model_name = kwargs["pretrained_model"]
         else:
             self.model_name = f"Cellpose default (cellpose {_pkg_version('cellpose')})"
 
