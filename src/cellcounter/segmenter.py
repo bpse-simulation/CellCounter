@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import platform
 import sys
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from typing import Callable, Protocol
 
 import numpy as np
@@ -92,6 +94,84 @@ def build_eval_kwargs(settings, accepted: set[str]) -> dict:
     return {k: v for k, v in params.items() if k in accepted}
 
 
+# Cellpose が名前だけで読み込める組み込みモデル（初回はダウンロードされる）
+BUILTIN_MODELS = {"cpsam", "cpsam_v2", "cpdino", "cpdino-vitb"}
+FALLBACK_DEFAULT_MODEL = "cpsam"  # Cellpose の既定が分からないとき（4.0〜4.1 の既定）
+
+
+def _cellpose_models_source() -> str:
+    """インストールされた cellpose/models.py の中身（torch を読み込まずに既定値を知るため）。"""
+    import importlib.util
+
+    spec = importlib.util.find_spec("cellpose")
+    if spec is None or not spec.submodule_search_locations:
+        return ""
+    p = Path(list(spec.submodule_search_locations)[0]) / "models.py"
+    return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+
+
+def cellpose_builtin_models(source: str | None = None) -> list[str]:
+    """インストールされた Cellpose の組み込みモデル（MODEL_NAMES の順）。分からなければ既知の一覧。"""
+    import ast
+    import re
+
+    src = _cellpose_models_source() if source is None else source
+    m = re.search(r"^MODEL_NAMES\s*=\s*(\[[^\]]*\])", src, re.M)
+    if m:
+        try:
+            names = [str(x) for x in ast.literal_eval(m.group(1))]
+            if names:
+                return names
+        except (ValueError, SyntaxError):
+            pass
+    return [FALLBACK_DEFAULT_MODEL] + sorted(BUILTIN_MODELS - {FALLBACK_DEFAULT_MODEL})
+
+
+def default_cellpose_model(source: str | None = None) -> str:
+    """インストールされた Cellpose の既定のモデル（CellposeModel の pretrained_model の既定値）。
+
+    Cellpose 4.2 以降は cpsam_v2、それより前は cpsam。分からなければ cpsam。
+    torch を読み込まないよう、models.py をテキストとして読む。
+    """
+    import re
+
+    src = _cellpose_models_source() if source is None else source
+    m = re.search(r"class CellposeModel\b.*?def __init__\(self[^)]*?pretrained_model\s*=\s*[\"']([^\"']+)[\"']",
+                  src, re.S)
+    return m.group(1) if m else FALLBACK_DEFAULT_MODEL
+
+
+def cellpose_models_dir() -> Path:
+    """Cellpose がモデルを置くフォルダ（環境変数 CELLPOSE_LOCAL_MODELS_PATH があればそこ）。"""
+    env = os.environ.get("CELLPOSE_LOCAL_MODELS_PATH")
+    return Path(env) if env else Path.home() / ".cellpose" / "models"
+
+
+def resolve_model(model: str, models_dir: Path | None = None) -> str:
+    """モデル指定をフルパス（または組み込みモデル名）にする。
+
+    1. 空欄 → ""（Cellpose の既定モデル）
+    2. 存在するファイル → そのまま
+    3. ~/.cellpose/models/<名前> が存在 → そのフルパス（再学習したモデルを名前だけで指定できる）
+    4. 組み込みモデル名（cpsam など） → そのまま Cellpose に渡す
+    それ以外は FileNotFoundError。
+    """
+    model = (model or "").strip().strip('"')
+    if not model:
+        return ""
+    p = Path(model).expanduser()
+    if p.is_file():
+        return str(p)
+    d = models_dir or cellpose_models_dir()
+    if (d / model).is_file():
+        return str(d / model)
+    if model in BUILTIN_MODELS:
+        return model
+    raise FileNotFoundError(
+        f"モデルが見つかりません: {model}\n"
+        f"（ファイルのパス、{d} にあるモデルの名前、または {', '.join(sorted(BUILTIN_MODELS))} を指定してください）")
+
+
 class CellposeSegmenter:
     def __init__(self, settings, log: Callable[[str], None] = print):
         from cellpose import models
@@ -102,8 +182,8 @@ class CellposeSegmenter:
 
         kwargs = {"gpu": gpu}
         if settings.model_path:
-            kwargs["pretrained_model"] = settings.model_path
-            self.model_name = settings.model_path
+            kwargs["pretrained_model"] = resolve_model(settings.model_path)
+            self.model_name = kwargs["pretrained_model"]
         else:
             self.model_name = f"Cellpose default (cellpose {_pkg_version('cellpose')})"
 

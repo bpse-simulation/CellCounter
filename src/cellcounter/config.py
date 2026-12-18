@@ -6,6 +6,12 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 
+def _default_model() -> str:
+    from .segmenter import default_cellpose_model
+
+    return default_cellpose_model()
+
+
 @dataclass
 class Settings:
     input_dir: str = ""
@@ -68,6 +74,25 @@ class Settings:
     def save(self, path: Path) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@dataclass
+class TrainSettings:
+    """再学習（cellcounter train）の設定。既定値は Cellpose の学習画面（train settings）と同じ。"""
+    train_dir: str = ""           # collect-train で作った学習用フォルダ（train/ と test/ がある）
+    model_name: str = ""          # できるモデルの名前
+    # 学習の出発点（パス、~/.cellpose/models の名前、または組み込みモデル名）。既定はインストールされた Cellpose の既定
+    base_model: str = field(default_factory=lambda: _default_model())
+    n_epochs: int = 100
+    learning_rate: float = 1e-5
+    weight_decay: float = 0.1
+    train_batch_size: int = 1
+    min_train_masks: int = 1      # マスクがこれより少ない画像は学習に使わない
+    use_gpu: bool = True
+    install: bool = True          # できたモデルを ~/.cellpose/models にコピーし、名前だけで使えるようにする
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 def user_config_path() -> Path | None:

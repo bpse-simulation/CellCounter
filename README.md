@@ -83,7 +83,7 @@ GUI の前回の設定は、このフォルダ直下の `gui_settings.json` に�
 
 | 項目 | 既定値 | 説明 |
 |---|---|---|
-| モデル | 空欄 | 空欄なら Cellpose の既定モデル（v4 では Cellpose‑SAM）。学習済みのカスタムモデルも指定できます |
+| モデル | 空欄 | 空欄なら Cellpose の既定モデル（v4 では Cellpose‑SAM）。学習済みのカスタムモデルも、ファイルのパスか `~/.cellpose/models` にあるモデルの名前で指定できます（[再学習モデルの作り方](#再学習モデルの作り方)） |
 | GPU を使う | ON | CUDA / Apple MPS が使えない環境では自動的に CPU で実行します |
 | 直径 (px) | 自動 | 細胞の大きさの目安。Cellpose‑SAM では通常は自動のままで構いません |
 | flow_threshold | 0.4 | 大きくすると検出数が増えます（形の崩れたマスクも許容されます） |
@@ -121,7 +121,7 @@ cellcounter run D:\data\exp01 --norm-percentile 1 98 --niter 2000         :: 正
 | `cell_measurements.csv` | 細胞ごとの計測（下記） |
 | `{name}_overlay.png` | 輪郭オーバーレイ。**緑 = 採用 / 赤 = 境界除去** |
 | `{name}_cp_masks.png` | ラベル画像（16bit。65535 個を超える場合は `.tif`） |
-| `{name}_seg.npy` | Cellpose GUI で開ける形式 |
+| `{name}_seg.npy` | Cellpose の画面で開いて確認・修正できるファイル（「未確認」の目印付き。直して保存すると学習の正解に使える） |
 | `settings.json` | 実行記録（設定、Cellpose / PyTorch のバージョン、デバイス、開始・終了時刻、状態、件数） |
 
 `image_summary.csv` が Excel で開かれていて書き込めないときは、`image_summary_YYYYMMDD_HHMMSS.csv` という名前で保存します。CSV は UTF‑8（BOM 付き）なので、Excel で開いても日本語のファイル名が文字化けしません。
@@ -145,6 +145,72 @@ cellcounter run D:\data\exp01 --norm-percentile 1 98 --niter 2000         :: 正
 
 ---
 
+## 再学習モデルの作り方
+
+Cellpose の既定のモデル（Cellpose 4.2 以降は `cpsam_v2`、それより前は `cpsam`）で数え間違いが多い画像は、**自分たちの画像で輪郭を確認・修正したデータを学習させた（ファインチューニングした）モデル** を作ると改善します。
+GUI の **「学習（モデルを作る・評価する）」タブ** で、上から順に進めます。人の作業は「Cellpose の画面で輪郭を直して保存する」だけで、ほかはボタン 1 つずつです。
+
+学習（③）には NVIDIA の GPU（CUDA 版 PyTorch）がある PC を使ってください。CPU でも動きますが、非常に時間がかかります。
+
+### 手順
+
+![学習タブ](docs/images/train-tab.png)
+
+**① 下書きを作る（任意）**：正解の輪郭（画像と同じフォルダの `<名前>_seg.npy`）を作る作業を、直すだけで済むようにします。
+
+1. 学習に使いたい画像だけ（目安 10〜30 枚）を 1 つのフォルダに入れ、「画像フォルダ」と、下書きを入れる「書き出し先」を選んで **「1. 書き出す」**。フォルダの画像をすべて、今のモデル（解析タブのモデルと設定）で輪郭を描いて書き出します（50 枚を超えるときは確認が出ます）
+2. **「2. Cellpose で開いて直す」**（書き出しが終わると押せます）。最初の下書きが Cellpose の画面で開くので、間違っている所を直して **Ctrl + S** で保存し、**← →** キーで次の画像へ進みます
+3. 全部の画像を保存したら②へ
+
+**Cellpose で一から輪郭をなぞった画像がすでにあるなら、①は飛ばして②から始めます。**
+
+![Cellpose で下書きを直す](docs/images/cellpose-draft.png)
+
+| Cellpose の画面での操作 | やり方 |
+|---|---|
+| 輪郭を消す | 輪郭の上で **Ctrl + クリック** |
+| 輪郭を足す | **右クリック** で描き始め、輪郭をなぞって始点に戻る |
+| 保存 | **Ctrl + S**（直す所がなくても、確認した画像は必ず保存。← → キーで次の画像へ） |
+
+下書きや、解析タブの「Cellpose で確認・修正できるファイル (_seg.npy)」で出したファイルには「未確認」の目印が付いています。Cellpose の画面で保存すると目印が消えます。**目印が残っている（人が確認していない）ファイルは、学習にも評価にも使いません**（モデル自身の答えで学習しても良くならないため）。
+
+数える・数えないの基準（浮遊細胞・死細胞・ゴミ・重なった細胞）は、輪郭を描く人の間でそろえてください。モデルはその基準をそのまま覚えます。
+
+**② 学習用に整理する**：①の書き出し先（または Cellpose でなぞった画像のフォルダ）を「正解付きフォルダ」に、、新しく作る学習用フォルダを指定して「整理する」。①から続けた場合は、正解付きフォルダは自動で入ります。確認済みの画像だけを集め、学習用（`train`）と、学習に使わないテスト用（`test`、既定 2 割）に分けます。分け方はファイル名で決まるので、何度実行しても同じです。
+
+**③ 学習する**：Cellpose の学習画面（train settings）と同じ項目を設定して「学習する」。
+- initial model：学習の出発点。組み込みモデル（既定はインストールされた Cellpose の既定。4.2 以降は `cpsam_v2`。`cpsam` も選べます）と `~/.cellpose/models` にあるモデルから選びます。一覧にないモデルは「参照…」で選べます
+- learning_rate（既定 1e-05）、weight_decay（既定 0.1）、n_epochs（既定 100）
+- model_name：できるモデルの名前。既定は Cellpose と同じ `cp4_日付_時刻`。分かりやすい名前に変えてかまいません
+
+学習に使う画像の一覧（ファイル名と輪郭の数）が下に出るので、確かめてから始めてください。数値でない・0 以下などの入力は、始める前にエラーになります。GPU がない・学習用の画像が 10 枚未満・テスト用の画像が 0 枚のときは、始める前に警告が出ます。できたモデルは `~/.cellpose/models` にコピーされ、**名前だけで使えます**（同じ名前のモデルがあるときは上書きせずに止まります）。進み具合はログに出ます。「停止」で止められます。
+
+![評価結果](docs/images/evaluation.png)
+
+**④ 評価する**：正解付きの画像をモデルで数え、**正解の個数と並べて表示** します（画像ごとの 正解・モデル・差（個数と %）、最後に合計）。比較用のモデル（既定は Cellpose の既定のモデル。例：`cpsam_v2`）を 1 つ追加できます。②のテスト用フォルダ（`学習用フォルダ\test`）を使うと、学習に使っていない画像で確かめられます。学習しなくても、正解付き画像のフォルダとモデルを選ぶだけで使えます。
+
+- 差 = モデル − 正解（＋ は数え過ぎ、− は数え漏れ）。合否の判定はしません。どこまでの差を許すかは、使う目的に合わせて決めてください
+- 結果は `正解付きフォルダ\evaluation\` に保存します：`evaluation.csv`（画像ごと）、`evaluation_summary.csv`（合計）、輪郭の重ね画像（`<名前>__truth.png` = 正解、`<名前>__<モデル>.png` = モデル）。表の行をダブルクリックすると重ね画像を開きます
+
+**できたモデルを使う**：解析タブの「モデル」欄に **名前だけ**（例 `msc_261217`）を書きます（`~/.cellpose/models` から探します）。ファイルのパスでも構いません。ほかの PC で使うときは、モデルのファイル（約 1.2 GB）をその PC の `~/.cellpose/models` にコピーします。
+
+### コマンドで行う場合（開発者向け）
+
+GUI の学習タブと同じ処理を CLI でも実行できます。
+
+```bat
+cellcounter export-train D:\data\exp01 D:\retrain\export01                 :: ① 下書きの書き出し（フォルダの画像をすべて）
+cellcounter collect-train D:\retrain\export01 --out D:\retrain\set01       :: ② 学習用に整理（--test-fraction 0.2、フォルダは複数可）
+cellcounter train D:\retrain\set01 --name msc_261217                       :: ③ 学習（--base-model cpsam_v2 --epochs 100 --learning-rate 1e-5 --weight-decay 0.1。--name 省略時は cp4_日付_時刻）
+cellcounter evaluate D:\retrain\set01\test --model msc_261217 --compare cpsam_v2   :: ④ 評価
+```
+
+- `train` は `python -m cellpose --train` を実行します。`--dry-run` でコマンドを表示するだけ、`--no-install` で `~/.cellpose/models` へのコピーを省略、`--cpu` で GPU を使わない。設定と実行したコマンドは `<学習用フォルダ>\train_<モデル名>.json` に残ります
+- `export-train` / `evaluate` は `--config settings.json`（解析結果の settings.json も可）で推論の設定を指定できます
+- 処理の本体は `src/cellcounter/training.py`（GUI は `gui/train_tab.py` から子プロセス `gui/worker.py` 経由で呼ぶ）
+
+---
+
 ## 構成
 
 ```
@@ -156,10 +222,12 @@ CellCounter/
 │   ├── imagefile.py         画像の読み書き（Unicode パス対応）
 │   ├── segmenter.py         Cellpose ラッパー・環境チェック
 │   ├── pipeline.py          バッチ処理本体（GUI と CLI で共通）
+│   ├── training.py          再学習（下書きの書き出し・学習用フォルダ・学習・評価）
 │   ├── config.py            設定（dataclass ⇔ JSON）
-│   ├── cli.py               cellcounter run / info / gui
+│   ├── cli.py               cellcounter run / info / gui / export-train / collect-train / train / evaluate
 │   └── gui/
-│       ├── app.py           PySide6 GUI
+│       ├── app.py           PySide6 GUI（解析タブ）
+│       ├── train_tab.py     学習タブ（① 書き出し ② 整理 ③ 学習 ④ 評価）
 │       └── worker.py        解析用の子プロセス（GUI が固まらず、即時停止も可能）
 └── tests/test_core.py       Cellpose 不要のテスト（スタブモデルで処理全体を確認）
 ```
