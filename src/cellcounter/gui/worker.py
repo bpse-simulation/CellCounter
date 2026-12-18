@@ -54,7 +54,7 @@ def train_task_entry(task, payload, queue, stop_event):
         factory = lambda st: CellposeSegmenter(st, log)  # noqa: E731
         if task == "export":
             s.input_dir = payload["input_dir"]
-            res = training.export_training(s, payload["out_dir"], payload["max_images"], factory, log)
+            res = training.export_training(s, payload["out_dir"], factory, log)
             result = {"written": len(res["written"]), "kept": len(res["kept"]), "out": str(res["out"])}
         elif task == "collect":
             res = training.collect_training(payload["dirs"], payload["out_dir"], payload["test_fraction"], log)

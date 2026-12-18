@@ -6,6 +6,12 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 
+def _default_model() -> str:
+    from .segmenter import default_cellpose_model
+
+    return default_cellpose_model()
+
+
 @dataclass
 class Settings:
     input_dir: str = ""
@@ -72,10 +78,11 @@ class Settings:
 
 @dataclass
 class TrainSettings:
-    """再学習（cellcounter train）の設定。既定値は cpsam のファインチューニングで使う値。"""
+    """再学習（cellcounter train）の設定。既定値は Cellpose の学習画面（train settings）と同じ。"""
     train_dir: str = ""           # collect-train で作った学習用フォルダ（train/ と test/ がある）
     model_name: str = ""          # できるモデルの名前
-    base_model: str = "cpsam"     # 学習の出発点（パス、~/.cellpose/models の名前、または cpsam）
+    # 学習の出発点（パス、~/.cellpose/models の名前、または組み込みモデル名）。既定はインストールされた Cellpose の既定
+    base_model: str = field(default_factory=lambda: _default_model())
     n_epochs: int = 100
     learning_rate: float = 1e-5
     weight_decay: float = 0.1

@@ -51,13 +51,24 @@ IMAGE_EXTS = (".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp")
 
 
 # ---------------------------------------------------------------- 1. 書き出し
-def pick_evenly(items: Sequence, n: int) -> list:
-    """items から n 個を等間隔に選ぶ（n <= 0 または items が n 個以下なら全部）。"""
-    items = list(items)
-    if n <= 0 or len(items) <= n:
-        return items
-    idx = np.unique(np.round(np.linspace(0, len(items) - 1, n)).astype(int))
-    return [items[i] for i in idx]
+MANY_IMAGES = 50  # これを超えると、なぞる手間が大きいので GUI で確認する
+
+
+def first_unconfirmed(folder: str | Path) -> Path | None:
+    """フォルダで、まだ確認していない（目印の残った）最初の画像。全部確認済みなら最初の画像。
+
+    「Cellpose で開いて直す」で、続きから始められるようにする。
+    """
+    d = Path(folder)
+    if not d.is_dir():
+        return None
+    for seg in sorted(d.glob("*_seg.npy")):
+        if is_prefill(seg):
+            img = image_for(seg)
+            if img is not None:
+                return img
+    imgs = list_images(d)
+    return imgs[0] if imgs else None
 
 
 def write_seg_npy(path: Path, masks: np.ndarray, image_path: Path, source: dict | None = None) -> None:
@@ -95,9 +106,11 @@ def image_for(seg_path: Path) -> Path | None:
     return None
 
 
-def export_training(s: Settings, out_dir: str | Path, max_images: int = 20,
+def export_training(s: Settings, out_dir: str | Path,
                     segmenter_factory: Callable | None = None, log: Log = print) -> dict:
-    """s.input_dir の画像を（最大 max_images 枚）推論し、画像と下書きの _seg.npy を out_dir に書き出す。
+    """s.input_dir の画像をすべて推論し、画像と下書きの _seg.npy を out_dir に書き出す。
+
+    何枚使うかは、人が画像フォルダに入れる画像で決める（ここでは選ばない）。
 
     確認済み（目印のない）_seg.npy が既にある画像は上書きしない（直した分を守る）。
     """
@@ -107,7 +120,7 @@ def export_training(s: Settings, out_dir: str | Path, max_images: int = 20,
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    files = pick_evenly(list_images(in_dir), max_images)
+    files = list_images(in_dir)
     if not files:
         raise ValueError(f"対象画像がありません（tif / png / jpg / bmp）: {in_dir}")
     write_howto(out)
@@ -142,7 +155,7 @@ def export_training(s: Settings, out_dir: str | Path, max_images: int = 20,
         "app": "CellCounter", "app_version": __version__,
         "created": datetime.now().isoformat(timespec="seconds"),
         "input_dir": str(in_dir.resolve()),
-        "model_path": s.model_path or "cpsam",  # 学習の出発点にするモデル
+        "model_path": s.model_path or _default_model(),  # 学習の出発点にするモデル
         "model_name": model_name,
         "settings": s.to_dict(),
         "images": written + kept,
@@ -275,12 +288,92 @@ def trained_model_path(ts: TrainSettings) -> Path:
     return Path(ts.train_dir) / "train" / "models" / ts.model_name
 
 
+def default_model_name(now: datetime | None = None) -> str:
+    """Cellpose の GUI と同じ形の自動のモデル名（cp4_YYYYMMDD_HHMMSS）。"""
+    return f"cp4_{(now or datetime.now()):%Y%m%d_%H%M%S}"
+
+
+def _default_model() -> str:
+    from .segmenter import default_cellpose_model
+
+    return default_cellpose_model()
+
+
+def available_models(models_dir: Path | None = None) -> list[str]:
+    """出発点に選べるモデル（Cellpose の GUI の initial model と同じ考え方）。
+
+    組み込みモデル（インストールされた Cellpose で使えるもの。Cellpose の既定（4.2 以降は cpsam_v2）が先頭）と、
+    ~/.cellpose/models にあるモデル（Cellpose の GUI の gui_models.txt に登録されたものを含む）。
+    """
+    from .segmenter import BUILTIN_MODELS, cellpose_builtin_models, cellpose_models_dir, default_cellpose_model
+
+    builtins = cellpose_builtin_models()
+    default = default_cellpose_model()
+    try:
+        import importlib.util
+        has_dino = importlib.util.find_spec("dinov3") is not None
+    except Exception:
+        has_dino = False
+    if not has_dino:  # cpdino は追加のパッケージ（dinov3）がないと使えない
+        builtins = [m for m in builtins if not m.startswith("cpdino")]
+    builtins = sorted(builtins, key=lambda m: m != default)  # 既定を先頭に（ほかは Cellpose と同じ順）
+
+    d = models_dir or cellpose_models_dir()
+    custom: list[str] = []
+    if d.is_dir():
+        listed = d / "gui_models.txt"
+        names = [p.name for p in d.iterdir() if p.is_file() and p.suffix.lower() not in (".txt", ".json", ".log")]
+        if listed.is_file():
+            names += [ln.strip() for ln in listed.read_text(encoding="utf-8", errors="replace").splitlines()]
+        custom = sorted({n for n in names if n and (d / n).is_file()
+                         and n not in BUILTIN_MODELS and n not in builtins and not n.startswith("cpdino")}, key=str.lower)
+    return builtins + custom
+
+
+def training_images(train_dir: str | Path) -> list[tuple[str, int]]:
+    """学習に使う画像と輪郭の数（collect-train で作った train/ の中身）。"""
+    root = Path(train_dir)
+    rows = []
+    csv_path = root / TRAIN_SET_FILE
+    if csv_path.is_file():
+        with open(csv_path, encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                if r.get("set") == "train" and (root / "train" / f"{r['name']}_masks.tif").is_file():
+                    rows.append((r["name"], int(r["n_masks"])))
+    if not rows:
+        for m in sorted((root / "train").glob("*_masks.tif")):
+            rows.append((m.name[: -len("_masks.tif")], count_cells(tifffile.imread(str(m)))))
+    # Cellpose の画面と同じく、拡張子付きのファイル名で見せる
+    imgs = {p.stem: p.name for p in (root / "train").iterdir()
+            if p.suffix.lower() in IMAGE_EXTS and not p.stem.endswith(("_masks", "_flows"))} if (root / "train").is_dir() else {}
+    return [(imgs.get(n, n), k) for n, k in rows]
+
+
+def parse_train_params(learning_rate: str, weight_decay: str, n_epochs: str) -> tuple[float, float, int]:
+    """画面の入力欄の文字を数値にする。数値でなければ、どの欄かが分かるエラーにする。"""
+    vals = []
+    for label, text, conv in (("learning_rate", learning_rate, float), ("weight_decay", weight_decay, float),
+                              ("n_epochs", n_epochs, int)):
+        try:
+            vals.append(conv(str(text).strip()))
+        except ValueError:
+            kind = "整数" if conv is int else "数値"
+            raise ValueError(f"{label} は{kind}で入力してください（入力: 「{text}」）") from None
+    return vals[0], vals[1], vals[2]
+
+
 def check_train_settings(ts: TrainSettings, models_dir: Path | None = None) -> None:
     """学習を始める前に分かる間違いを止める（何時間も学習してから失敗しないように）。"""
     from .segmenter import cellpose_models_dir
 
     if not ts.model_name or any(c in ts.model_name for c in '\\/:*?"<>| '):
-        raise ValueError("モデル名を指定してください（空白や \\ / : * ? \" < > | は使えません）")
+        raise ValueError("model_name（モデル名）を指定してください（空白や \\ / : * ? \" < > | は使えません）")
+    if not (isinstance(ts.learning_rate, (int, float)) and ts.learning_rate > 0):
+        raise ValueError("learning_rate は 0 より大きい数にしてください（例 1e-05）")
+    if not (isinstance(ts.weight_decay, (int, float)) and ts.weight_decay >= 0):
+        raise ValueError("weight_decay は 0 以上の数にしてください（例 0.1）")
+    if not (isinstance(ts.n_epochs, int) and ts.n_epochs >= 1):
+        raise ValueError("n_epochs は 1 以上の整数にしてください（例 100）")
     train = Path(ts.train_dir) / "train"
     if not train.is_dir() or not any(train.glob("*_masks.tif")):
         raise FileNotFoundError(f"学習用の画像がありません: {train}（先に cellcounter collect-train を実行してください）")
@@ -446,7 +539,7 @@ def count_diff(true_n: int, pred_n: int) -> tuple[int, float | str]:
 
 
 def model_label(model: str) -> str:
-    return model or "cpsam (既定)"
+    return model or "既定のモデル"  # Cellpose 4.2 以降の既定は cpsam_v2（版によって違う）
 
 
 def _safe(name: str) -> str:
@@ -547,9 +640,9 @@ Cellpose 再学習用の書き出し（CellCounter）
 
 このフォルダには、画像と、今のモデルの結果を「下書き」として入れた <名前>_seg.npy が入っています。
 
-1. Cellpose の GUI を起動する（CellCounter と同じ Python 環境で）:
-       python -m cellpose
-2. このフォルダの画像を GUI にドラッグ＆ドロップして開く。下書きのマスクが表示される。
+1. CellCounter の「学習」タブ①の「2. Cellpose で開いて直す」を押す（最初の下書きが開く）。
+   または、Cellpose を起動して（python -m cellpose）、このフォルダの画像をドラッグ＆ドロップして開く。
+2. 下書きのマスクが表示される。
    ← → キーで同じフォルダの前後の画像へ移れる（移る前に Ctrl + S で保存する。自動では保存されない）。
 3. マスクを直す
    - 消す：消したいマスクの上で Ctrl + クリック
@@ -563,7 +656,7 @@ Cellpose 再学習用の書き出し（CellCounter）
    （コマンドで行う場合:
        cellcounter collect-train <このフォルダ> --out <学習用フォルダ>
        cellcounter train <学習用フォルダ> --name <モデル名>
-       cellcounter evaluate <学習用フォルダ>\\test --model <モデル名> --compare cpsam ）
+       cellcounter evaluate <学習用フォルダ>\\test --model <モデル名> --compare cpsam_v2 ）
 
 コツ
 - 数える・数えない の基準（浮遊細胞、死細胞、重なった細胞など）を先に決め、全員で同じ基準で直す。

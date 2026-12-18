@@ -96,6 +96,49 @@ def build_eval_kwargs(settings, accepted: set[str]) -> dict:
 
 # Cellpose が名前だけで読み込める組み込みモデル（初回はダウンロードされる）
 BUILTIN_MODELS = {"cpsam", "cpsam_v2", "cpdino", "cpdino-vitb"}
+FALLBACK_DEFAULT_MODEL = "cpsam"  # Cellpose の既定が分からないとき（4.0〜4.1 の既定）
+
+
+def _cellpose_models_source() -> str:
+    """インストールされた cellpose/models.py の中身（torch を読み込まずに既定値を知るため）。"""
+    import importlib.util
+
+    spec = importlib.util.find_spec("cellpose")
+    if spec is None or not spec.submodule_search_locations:
+        return ""
+    p = Path(list(spec.submodule_search_locations)[0]) / "models.py"
+    return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+
+
+def cellpose_builtin_models(source: str | None = None) -> list[str]:
+    """インストールされた Cellpose の組み込みモデル（MODEL_NAMES の順）。分からなければ既知の一覧。"""
+    import ast
+    import re
+
+    src = _cellpose_models_source() if source is None else source
+    m = re.search(r"^MODEL_NAMES\s*=\s*(\[[^\]]*\])", src, re.M)
+    if m:
+        try:
+            names = [str(x) for x in ast.literal_eval(m.group(1))]
+            if names:
+                return names
+        except (ValueError, SyntaxError):
+            pass
+    return [FALLBACK_DEFAULT_MODEL] + sorted(BUILTIN_MODELS - {FALLBACK_DEFAULT_MODEL})
+
+
+def default_cellpose_model(source: str | None = None) -> str:
+    """インストールされた Cellpose の既定のモデル（CellposeModel の pretrained_model の既定値）。
+
+    Cellpose 4.2 以降は cpsam_v2、それより前は cpsam。分からなければ cpsam。
+    torch を読み込まないよう、models.py をテキストとして読む。
+    """
+    import re
+
+    src = _cellpose_models_source() if source is None else source
+    m = re.search(r"class CellposeModel\b.*?def __init__\(self[^)]*?pretrained_model\s*=\s*[\"']([^\"']+)[\"']",
+                  src, re.S)
+    return m.group(1) if m else FALLBACK_DEFAULT_MODEL
 
 
 def cellpose_models_dir() -> Path:

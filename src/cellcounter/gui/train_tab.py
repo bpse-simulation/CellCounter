@@ -1,4 +1,4 @@
-"""「学習」タブ：Cellpose の再学習（① 下書きの書き出し → ② 学習用に整理 → ③ 学習 → ④ 評価）。
+"""「学習」タブ：Cellpose の再学習（① 下書きを作る（任意）→ ② 学習用に整理 → ③ 学習 → ④ 評価）。
 
 各作業は解析と同じく子プロセス（worker.train_task_entry）で実行するので、GUI は固まらず、停止もできる。
 ④ の評価は、学習しなくても単独で使える（正解付き画像のフォルダとモデルを選ぶだけ）。
@@ -14,12 +14,14 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..config import TrainSettings
+from ..segmenter import default_cellpose_model
+from ..training import available_models, default_model_name, training_images
 from . import worker
 
 EVAL_COLUMNS = ["ファイル", "正解", "モデル", "差", "差 %", "比較モデル", "差", "差 %"]
@@ -80,37 +82,38 @@ class TrainTab(QWidget):
         pv = QVBoxLayout(panel)
 
         # ① 下書きの書き出し
-        g1 = QGroupBox("① 下書きを書き出す（任意）")
+        g1 = QGroupBox("① 下書きを作る（任意）")
         f1 = QFormLayout(g1)
-        f1.addRow(_hint("今のモデル（解析タブのモデルと設定）で輪郭を描き、Cellpose で直せる形で書き出します。"
-                        "一から輪郭をなぞる場合は不要です。"))
+        f1.addRow(_hint("手順：1. 書き出す → 2. Cellpose で開いて間違いを直し Ctrl+S → ②へ\n"
+                        "今のモデル（解析タブのモデルと設定）で輪郭の下書きを作り、直すだけで済むようにします。"
+                        "Cellpose で一から輪郭をなぞった画像があるなら、①は飛ばして②から始めてください。"))
         self.ed_ex_in, row = self._path_row(title="画像フォルダを選択")
+        self.ed_ex_in.setToolTip("学習に使いたい画像だけを入れたフォルダ（目安 10〜30 枚）。フォルダの画像はすべて書き出します")
         f1.addRow("画像フォルダ", row)
         self.ed_ex_out, row = self._path_row(title="書き出し先を選択")
+        self.ed_ex_out.textChanged.connect(self._update_cellpose_button)
+        self.ed_ex_out.setPlaceholderText("下書きを入れる新しいフォルダ")
         f1.addRow("書き出し先", row)
-        self.sp_ex_n = QSpinBox()
-        self.sp_ex_n.setRange(0, 10000)
-        self.sp_ex_n.setValue(20)
-        self.sp_ex_n.setSpecialValueText("全部")
-        self.sp_ex_n.setToolTip("等間隔に選びます。0 = 全部")
-        f1.addRow("最大枚数", self.sp_ex_n)
-        self.btn_export = QPushButton("書き出す")
+        self.btn_export = QPushButton("1. 書き出す")
         self.btn_export.clicked.connect(self._export)
-        self.btn_cellpose = QPushButton("Cellpose を開く")
-        self.btn_cellpose.setToolTip("Cellpose の画面を開きます。画像を開いて輪郭を直し、Ctrl+S で保存してください")
+        self.btn_cellpose = QPushButton("2. Cellpose で開いて直す")
+        self.btn_cellpose.setToolTip("書き出した最初の画像を Cellpose で開きます。輪郭を直して Ctrl+S で保存し、"
+                                     "← → キーで次の画像へ進みます")
+        self.btn_cellpose.setEnabled(False)  # 書き出しが終わってから
         self.btn_cellpose.clicked.connect(self._open_cellpose)
         r1 = QHBoxLayout()
         r1.addStretch()
-        r1.addWidget(self.btn_cellpose)
         r1.addWidget(self.btn_export)
+        r1.addWidget(QLabel("→"))
+        r1.addWidget(self.btn_cellpose)
         f1.addRow(r1)
         pv.addWidget(g1)
 
         # ② 学習用に整理
         g2 = QGroupBox("② 学習用に整理する")
         f2 = QFormLayout(g2)
-        f2.addRow(_hint("Cellpose で保存した輪郭（<名前>_seg.npy）がある画像フォルダを選びます。"
-                        "保存していない下書きは使いません。一部をテスト用に取り分けます。"))
+        f2.addRow(_hint("Cellpose で保存した輪郭（<名前>_seg.npy）がある画像フォルダを選び、「整理する」→ ③へ。"
+                        "保存していない下書きは使いません。一部をテスト用に取り分け、④の評価に使います。"))
         self.ed_col_in, row = self._path_row(title="正解付き画像のフォルダを選択")
         f2.addRow("正解付きフォルダ", row)
         self.ed_col_out, row = self._path_row(title="学習用フォルダを選択")
@@ -130,34 +133,51 @@ class TrainTab(QWidget):
         f2.addRow(r2)
         pv.addWidget(g2)
 
-        # ③ 学習
+        # ③ 学習（Cellpose の GUI の train settings と同じ項目）
         d = TrainSettings()
         g3 = QGroupBox("③ 学習する")
         f3 = QFormLayout(g3)
-        f3.addRow(_hint("GPU（NVIDIA）がある PC で実行してください。CPU だと非常に時間がかかります。"))
+        f3.addRow(_hint("②の学習用フォルダを選び、設定を確かめて「学習する」→ ④へ。"
+                        "GPU（NVIDIA）がある PC で実行してください。CPU だと非常に時間がかかります。"))
         self.ed_tr_dir, row = self._path_row(title="学習用フォルダを選択")
+        self.ed_tr_dir.textChanged.connect(self._refresh_train_list)
         f3.addRow("学習用フォルダ", row)
-        self.ed_tr_name = QLineEdit()
-        self.ed_tr_name.setPlaceholderText("例: msc_261217（英数字と _ -）")
-        f3.addRow("モデル名", self.ed_tr_name)
-        self.ed_tr_base = QLineEdit(d.base_model)
-        self.ed_tr_base.setToolTip("学習の出発点。cpsam（既定）、~/.cellpose/models にあるモデルの名前、またはファイルのパス")
-        f3.addRow("出発点のモデル", self.ed_tr_base)
-        self.sp_epochs = QSpinBox()
-        self.sp_epochs.setRange(1, 10000)
-        self.sp_epochs.setValue(d.n_epochs)
-        f3.addRow("エポック数", self.sp_epochs)
+        self.cmb_base = QComboBox()
+        self.cmb_base.setEditable(True)
+        self.cmb_base.setToolTip("学習の出発点（Cellpose の initial model）。組み込みモデルと ~/.cellpose/models にある"
+                                 "モデルから選ぶか、「参照…」で一覧にないモデルファイルを選びます。既定は Cellpose の既定（4.2 以降は cpsam_v2）")
+        b_base = QPushButton("参照…")
+        b_base.clicked.connect(self._browse_base)
+        rb = QHBoxLayout()
+        rb.addWidget(self.cmb_base, 1)
+        rb.addWidget(b_base)
+        f3.addRow("initial model", rb)
+        self.refresh_models(select=d.base_model)
         self.ed_lr = QLineEdit(f"{d.learning_rate:g}")
+        self.ed_lr.setToolTip("学習率。既定 1e-05")
         self.ed_wd = QLineEdit(f"{d.weight_decay:g}")
-        lw = QHBoxLayout()
-        lw.addWidget(QLabel("学習率"))
-        lw.addWidget(self.ed_lr, 1)
-        lw.addWidget(QLabel("weight decay"))
-        lw.addWidget(self.ed_wd, 1)
-        f3.addRow(lw)
+        self.ed_wd.setToolTip("既定 0.1")
+        self.ed_epochs = QLineEdit(str(d.n_epochs))
+        self.ed_epochs.setToolTip("学習の繰り返し回数。既定 100")
+        self.ed_tr_name = QLineEdit(default_model_name())
+        self.ed_tr_name.setToolTip("できるモデルの名前（英数字と _ -）。既定は Cellpose と同じ cp4_日付_時刻")
+        f3.addRow("learning_rate", self.ed_lr)
+        f3.addRow("weight_decay", self.ed_wd)
+        f3.addRow("n_epochs", self.ed_epochs)
+        f3.addRow("model_name", self.ed_tr_name)
         self.cb_install = QCheckBox("できたモデルを ~/.cellpose/models にコピー（名前だけで使える）")
         self.cb_install.setChecked(d.install)
         f3.addRow(self.cb_install)
+        self.lb_train_list = QLabel("学習に使う画像: なし")
+        self.train_list = QTableWidget(0, 2)
+        self.train_list.setHorizontalHeaderLabels(["filenames", "# of masks"])
+        self.train_list.verticalHeader().setVisible(False)
+        self.train_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.train_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.train_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.train_list.setFixedHeight(150)
+        f3.addRow(self.lb_train_list)
+        f3.addRow(self.train_list)
         self.btn_train = QPushButton("学習する")
         self.btn_train.clicked.connect(self._train)
         r3 = QHBoxLayout()
@@ -169,15 +189,15 @@ class TrainTab(QWidget):
         # ④ 評価
         g4 = QGroupBox("④ 評価する（学習しなくても使えます）")
         f4 = QFormLayout(g4)
-        f4.addRow(_hint("正解付きの画像をモデルで数え、正解の個数と並べます。"
+        f4.addRow(_hint("正解付きの画像をモデルで数え、正解の個数と並べます（「評価する」→ 右の表）。"
                         "②のテスト用フォルダ（学習用フォルダ\\test）を使うと、学習に使っていない画像で確かめられます。"))
         self.ed_ev_dir, row = self._path_row(title="正解付き画像のフォルダを選択")
         f4.addRow("正解付きフォルダ", row)
         self.ed_ev_model, row = self._path_row(folder=False, title="モデルを選択")
-        self.ed_ev_model.setPlaceholderText("空欄 = cpsam（既定）／モデルの名前かパス")
+        self.ed_ev_model.setPlaceholderText("空欄 = Cellpose の既定のモデル／モデルの名前かパス")
         f4.addRow("モデル", row)
         self.cb_compare = QCheckBox("比較用のモデル")
-        self.ed_ev_compare = QLineEdit("cpsam")
+        self.ed_ev_compare = QLineEdit(default_cellpose_model())
         self.ed_ev_compare.setEnabled(False)
         self.cb_compare.toggled.connect(self.ed_ev_compare.setEnabled)
         f4.addRow(self.cb_compare, self.ed_ev_compare)
@@ -243,6 +263,48 @@ class TrainTab(QWidget):
         root.addLayout(bottom)
         self._set_compare_columns(False)
 
+    def refresh_models(self, select: str | None = None):
+        """initial model の一覧を作り直す（学習でモデルが増えたときにも呼ぶ）。"""
+        cur = select if select is not None else self.cmb_base.currentText()
+        self.cmb_base.blockSignals(True)
+        self.cmb_base.clear()
+        try:
+            names = available_models()
+        except Exception:
+            names = [default_cellpose_model()]
+        self.cmb_base.addItems(names)
+        i = self.cmb_base.findText(cur)
+        if i >= 0:
+            self.cmb_base.setCurrentIndex(i)
+        else:
+            self.cmb_base.setEditText(cur)
+        self.cmb_base.blockSignals(False)
+
+    def _browse_base(self):
+        p, _ = QFileDialog.getOpenFileName(self, "出発点のモデルを選択", "", "すべてのファイル (*)")
+        if p:
+            self.cmb_base.setEditText(p)
+
+    def _refresh_train_list(self):
+        rows = []
+        d = self.ed_tr_dir.text().strip()
+        if d and Path(d).is_dir():
+            try:
+                rows = training_images(d)
+            except Exception:
+                rows = []
+        self.train_list.setRowCount(len(rows))
+        for i, (name, n) in enumerate(rows):
+            self.train_list.setItem(i, 0, QTableWidgetItem(name))
+            it = QTableWidgetItem()
+            it.setData(Qt.ItemDataRole.DisplayRole, n)
+            it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.train_list.setItem(i, 1, it)
+        total = sum(n for _, n in rows)
+        n_test = len(list((Path(d) / "test").glob("*_masks.tif"))) if d and (Path(d) / "test").is_dir() else 0
+        self.lb_train_list.setText(f"学習に使う画像: {len(rows)} 枚（輪郭 {total} 個）／テスト用 {n_test} 枚"
+                                   if rows else "学習に使う画像: なし（②で整理した学習用フォルダを指定）")
+
     def _set_compare_columns(self, show: bool):
         for c in range(5, 8):
             self.table.setColumnHidden(c, not show)
@@ -298,9 +360,21 @@ class TrainTab(QWidget):
         if not out:
             QMessageBox.warning(self, "CellCounter", "書き出し先を指定してください")
             return
-        self.log("① 下書きの書き出しを開始")
-        self._run("export", {"settings": self._settings_dict(), "input_dir": str(src), "out_dir": out,
-                             "max_images": self.sp_ex_n.value()}, "書き出し中…", Path(out))
+        from ..imagefile import list_images
+        from ..training import MANY_IMAGES
+
+        n = len(list_images(src))
+        if n > MANY_IMAGES:
+            ans = QMessageBox.question(
+                self, "CellCounter",
+                f"画像フォルダに {n} 枚あります。すべて書き出すと、Cellpose で確認・修正する手間が大きくなります"
+                f"（目安 10〜30 枚）。\n\n使う画像だけを別のフォルダに入れてから書き出すこともできます。"
+                f"\n\nこのまま {n} 枚を書き出しますか？")
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self.log(f"① 下書きの書き出しを開始（{n} 枚）")
+        self._run("export", {"settings": self._settings_dict(), "input_dir": str(src), "out_dir": out},
+                  "書き出し中…", Path(out))
 
     def _collect(self):
         if not self._ready():
@@ -325,20 +399,25 @@ class TrainTab(QWidget):
         d = self._need_dir(self.ed_tr_dir, "学習用フォルダ")
         if d is None:
             return
+        from ..training import parse_train_params
+
         try:
-            lr, wd = float(self.ed_lr.text()), float(self.ed_wd.text())
-        except ValueError:
-            QMessageBox.warning(self, "CellCounter", "学習率と weight decay は数値で指定してください（例 1e-5, 0.1）")
+            lr, wd, epochs = parse_train_params(self.ed_lr.text(), self.ed_wd.text(), self.ed_epochs.text())
+        except ValueError as e:
+            QMessageBox.warning(self, "CellCounter", str(e))
             return
         gpu = bool(self.main.env_info.get("gpu_available"))
         ts = TrainSettings(train_dir=str(d), model_name=self.ed_tr_name.text().strip(),
-                           base_model=self.ed_tr_base.text().strip() or "cpsam",
-                           n_epochs=self.sp_epochs.value(), learning_rate=lr, weight_decay=wd,
+                           base_model=self.cmb_base.currentText().strip() or default_cellpose_model(),
+                           n_epochs=epochs, learning_rate=lr, weight_decay=wd,
                            use_gpu=gpu, install=self.cb_install.isChecked())
         from ..training import check_train_settings, train_warnings
 
         try:
             check_train_settings(ts)
+            from ..segmenter import resolve_model
+
+            resolve_model(ts.base_model)
         except Exception as e:
             QMessageBox.warning(self, "CellCounter", str(e))
             return
@@ -439,9 +518,17 @@ class TrainTab(QWidget):
         if task == "export":
             self.log(f"① {r['written']} 枚を書き出しました: {r['out']}"
                      + (f"（確認済みで上書きしなかった画像 {r['kept']} 枚）" if r["kept"] else ""))
-            self.log("→ 「Cellpose を開く」で書き出し先の画像を開き、輪郭を直して Ctrl+S で保存してください")
+            self.log("→ 「2. Cellpose で開いて直す」で輪郭を直し、Ctrl+S で保存。← → キーで次の画像へ。"
+                     "全部終わったら②へ")
             self.ed_col_in.setText(r["out"])
             self.lb_status.setText("書き出し完了")
+            self.btn_cellpose.setEnabled(True)
+            self.export_dir = Path(r["out"])
+            ans = QMessageBox.question(self, "CellCounter",
+                                       f"{len(r['written'])} 枚の下書きを書き出しました。\n\n"
+                                       "続けて Cellpose で開いて直しますか？")
+            if ans == QMessageBox.StandardButton.Yes:
+                self._open_cellpose()
         elif task == "collect":
             self.log(f"② 学習用 {r['n_train']} 枚、テスト用 {r['n_test']} 枚: {r['out']}")
             if r["n_prefill"]:
@@ -450,15 +537,18 @@ class TrainTab(QWidget):
                 self.log(f"  画像が見つからない _seg.npy: {', '.join(r['missing_image'])}")
             self.ed_tr_dir.setText(r["out"])
             self.ed_ev_dir.setText(str(Path(r["out"]) / "test") if r["n_test"] else "")
-            if r.get("base_model") and r["base_model"] != "cpsam":
-                self.ed_tr_base.setText(r["base_model"])
+            if r.get("base_model") and r["base_model"] != default_cellpose_model():
+                self.cmb_base.setEditText(r["base_model"])
+            self._refresh_train_list()
             self.lb_status.setText("整理完了")
         elif task == "train":
             self.log(f"③ 学習完了: {r['model']}")
             self.log(f"→ ④で評価し、良ければ解析タブのモデル欄に「{r['name']}」と書いて使います")
             self.ed_ev_model.setText(r["name"] if self.cb_install.isChecked() else r["model"])
             self.cb_compare.setChecked(True)
-            self.ed_ev_compare.setText(self.ed_tr_base.text().strip() or "cpsam")
+            self.ed_ev_compare.setText(self.cmb_base.currentText().strip() or default_cellpose_model())
+            self.refresh_models()
+            self.ed_tr_name.setText(default_model_name())  # 次に学習するときに同じ名前にならないように
             self.lb_status.setText("学習完了")
         elif task == "evaluate":
             self._show_eval_summary(r)
@@ -537,15 +627,34 @@ class TrainTab(QWidget):
         if self.out_dir and Path(self.out_dir).exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.out_dir)))
 
+    def _update_cellpose_button(self):
+        """書き出し先に下書きがあれば「2. Cellpose で開いて直す」を押せるようにする（前回の続きにも使える）。"""
+        t = self.ed_ex_out.text().strip()
+        self.export_dir = None
+        self.btn_cellpose.setEnabled(bool(t) and Path(t).is_dir() and any(Path(t).glob("*_seg.npy")))
+
+    def _first_draft(self) -> Path | None:
+        from ..training import first_unconfirmed
+
+        t = self.ed_ex_out.text().strip()
+        d = getattr(self, "export_dir", None) or (Path(t) if t else None)
+        return first_unconfirmed(d) if d is not None else None
+
     def _open_cellpose(self):
         from ..training import python_for_subprocess
 
         exe = Path(python_for_subprocess())
         w = exe.with_name("pythonw.exe")
         kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+        first = self._first_draft()
+        if first is not None:  # 最初の下書きを開いた状態で起動（← → で同じフォルダの次の画像へ）
+            cmd = ["-c", "from cellpose.gui import gui; import sys; gui.run(image=sys.argv[1])", str(first)]
+        else:
+            cmd = ["-m", "cellpose"]
         try:
-            subprocess.Popen([str(w if w.is_file() else exe), "-m", "cellpose"], **kw)
-            self.log("Cellpose を起動しています（少し時間がかかります）。画像を開いて輪郭を直し、Ctrl+S で保存してください")
+            subprocess.Popen([str(w if w.is_file() else exe), *cmd], **kw)
+            self.log("Cellpose を起動しています（少し時間がかかります）。輪郭を直して Ctrl+S で保存し、"
+                     "← → キーで次の画像へ進んでください")
         except Exception as e:
             QMessageBox.warning(self, "CellCounter", f"Cellpose を起動できません: {e}")
 

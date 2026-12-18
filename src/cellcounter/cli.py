@@ -43,10 +43,9 @@ def _build_parser() -> argparse.ArgumentParser:
     e.add_argument("input_dir", help="画像フォルダ")
     e.add_argument("output_dir", help="書き出し先（Cellpose の GUI で直すフォルダ）")
     e.add_argument("--config", help="推論の設定 JSON（解析結果の settings.json も可）")
-    e.add_argument("--model", dest="model_path", help="下書きを作るモデル（省略すると cpsam）")
+    e.add_argument("--model", dest="model_path", help="下書きを作るモデル（省略すると Cellpose の既定。4.2 以降は cpsam_v2）")
     e.add_argument("--cpu", action="store_true", help="GPU を使わない")
     e.add_argument("--diameter", type=float)
-    e.add_argument("--max-images", type=int, default=20, help="書き出す最大枚数（等間隔に選ぶ。0 = 全部。既定 20）")
 
     c = sub.add_parser("collect-train", help="Cellpose の GUI で直して保存した画像を集めて学習用フォルダを作る")
     c.add_argument("dirs", nargs="+", help="export-train の書き出し先（複数可）")
@@ -55,8 +54,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     t = sub.add_parser("train", help="学習用フォルダで Cellpose を再学習する（python -m cellpose --train）")
     t.add_argument("train_dir", help="collect-train で作った学習用フォルダ")
-    t.add_argument("--name", required=True, dest="model_name", help="できるモデルの名前")
-    t.add_argument("--base-model", help="学習の出発点（既定 cpsam。export-train で使ったモデルを指定することも可）")
+    t.add_argument("--name", dest="model_name", help="できるモデルの名前（省略すると cp4_YYYYMMDD_HHMMSS）")
+    t.add_argument("--base-model", help="学習の出発点（既定は Cellpose の既定。4.2 以降は cpsam_v2。cpsam、~/.cellpose/models にあるモデルの名前、またはパス）")
     t.add_argument("--epochs", type=int, dest="n_epochs", help="エポック数（既定 100）")
     t.add_argument("--learning-rate", type=float, help="学習率（既定 1e-5）")
     t.add_argument("--weight-decay", type=float, help="既定 0.1")
@@ -69,8 +68,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     v = sub.add_parser("evaluate", help="正解付きの画像をモデルで数え、正解の個数と比べる")
     v.add_argument("test_dir", help="画像と正解（Cellpose で保存した <名前>_seg.npy か <名前>_masks.tif）があるフォルダ")
-    v.add_argument("--model", default="", help="評価するモデル（省略すると cpsam）")
-    v.add_argument("--compare", help="比較用のモデル（任意。例: cpsam）")
+    v.add_argument("--model", default="", help="評価するモデル（省略すると Cellpose の既定。4.2 以降は cpsam_v2）")
+    v.add_argument("--compare", help="比較用のモデル（任意。例: cpsam_v2）")
     v.add_argument("--config", help="推論の設定 JSON（解析結果の settings.json も可）")
     v.add_argument("--cpu", action="store_true")
     v.add_argument("--out", help="結果の保存先フォルダ（既定 <test_dir>/evaluation）")
@@ -81,7 +80,9 @@ def _build_parser() -> argparse.ArgumentParser:
 def _train_settings_from_args(a):
     from .config import TrainSettings
 
-    ts = TrainSettings(train_dir=a.train_dir, model_name=a.model_name)
+    from .training import default_model_name
+
+    ts = TrainSettings(train_dir=a.train_dir, model_name=a.model_name or default_model_name())
     for k in ("base_model", "n_epochs", "learning_rate", "weight_decay", "train_batch_size", "min_train_masks"):
         v = getattr(a, k)
         if v is not None:
@@ -102,7 +103,7 @@ def _cmd_export_train(a) -> int:
         s.diameter = a.diameter
     if a.cpu:
         s.use_gpu = False
-    res = export_training(s, a.output_dir, a.max_images)
+    res = export_training(s, a.output_dir)
     print(f"\n{len(res['written'])} 枚を書き出しました: {res['out']}")
     if res["kept"]:
         print(f"  確認済みのため上書きしなかった画像: {', '.join(res['kept'])}")
@@ -121,7 +122,9 @@ def _cmd_collect_train(a) -> int:
         print(f"  画像が見つからない _seg.npy: {', '.join(res['missing_image'])}")
     if res["no_masks"]:
         print(f"  マスクが 1 つもない画像（学習では使われません）: {', '.join(res['no_masks'])}")
-    base = f" --base-model {res['base_model']}" if res["base_model"] and res["base_model"] != "cpsam" else ""
+    from .segmenter import default_cellpose_model
+
+    base = f" --base-model {res['base_model']}" if res["base_model"] and res["base_model"] != default_cellpose_model() else ""
     print(f"\n次のコマンドで学習します:\n  cellcounter train \"{res['out']}\" --name <モデル名>{base}")
     return 0
 

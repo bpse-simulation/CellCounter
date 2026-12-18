@@ -290,11 +290,11 @@ def test_export_train_writes_prefill_and_protects_confirmed():
     with tempfile.TemporaryDirectory() as d:
         src, out = Path(d) / "画像", Path(d) / "書き出し"
         src.mkdir()
-        for i in range(5):
+        for i in range(3):
             tifffile.imwrite(str(src / f"img{i}.tif"), synthetic_image())
-        res = export_training(Settings(input_dir=str(src)), out, max_images=3,
+        res = export_training(Settings(input_dir=str(src)), out,
                               segmenter_factory=lambda st: StubSegmenter(), log=lambda m: None)
-        assert res["written"] == ["img0.tif", "img2.tif", "img4.tif"]  # 等間隔に 3 枚
+        assert res["written"] == ["img0.tif", "img1.tif", "img2.tif"]  # フォルダの画像をすべて
         assert (out / HOWTO_FILE).exists() and (out / INFO_FILE).exists()
         seg = out / "img0_seg.npy"
         dat = np.load(str(seg), allow_pickle=True).item()
@@ -308,7 +308,10 @@ def test_export_train_writes_prefill_and_protects_confirmed():
         dat["masks"][:] = 0
         np.save(str(seg), dat, allow_pickle=True)
         assert not is_prefill(seg)
-        res = export_training(Settings(input_dir=str(src)), out, max_images=3,
+        from cellcounter.training import first_unconfirmed
+
+        assert first_unconfirmed(out).name == "img1.tif"  # 確認済みの img0 を飛ばして続きから開く
+        res = export_training(Settings(input_dir=str(src)), out,
                               segmenter_factory=lambda st: StubSegmenter(), log=lambda m: None)
         assert res["kept"] == ["img0.tif"] and "img0.tif" not in res["written"]
         assert np.load(str(seg), allow_pickle=True).item()["masks"].max() == 0
@@ -556,6 +559,106 @@ def test_saved_seg_is_unconfirmed_and_not_collected():
         _restore_cellpose(saved)
 
 
+def test_train_settings_like_cellpose_gui():
+    """学習タブ③：initial model の一覧・自動のモデル名・入力値の検証・学習に使う画像の一覧。"""
+    from datetime import datetime
+
+    import tifffile
+
+    from cellcounter.config import TrainSettings
+    from cellcounter.training import (
+        available_models, check_train_settings, collect_training, default_model_name, parse_train_params,
+        training_images, write_seg_npy,
+    )
+
+    assert default_model_name(datetime(2026, 12, 18, 0, 10, 43)) == "cp4_20261218_001043"
+    d0 = TrainSettings()
+    from cellcounter.segmenter import default_cellpose_model
+
+    assert (d0.base_model, d0.learning_rate, d0.weight_decay, d0.n_epochs) == (default_cellpose_model(), 1e-5, 0.1, 100)
+
+    assert parse_train_params("1e-05", "0.1", "100") == (1e-5, 0.1, 100)
+    for args, key in ((("abc", "0.1", "100"), "learning_rate"), (("1e-5", "", "100"), "weight_decay"),
+                      (("1e-5", "0.1", "1.5"), "n_epochs")):
+        try:
+            parse_train_params(*args)
+        except ValueError as e:
+            assert key in str(e)
+        else:
+            raise AssertionError(args)
+
+    with tempfile.TemporaryDirectory() as d:
+        models = Path(d) / "models"
+        models.mkdir()
+        for n in ("cpsam", "cpsam_v2", "cpdino", "my_model", "other"):
+            (models / n).write_bytes(b"x")
+        (models / "gui_models.txt").write_text("other\nmissing_model\n", encoding="utf-8")
+        names = available_models(models)
+        assert names[0] == default_cellpose_model()             # Cellpose の既定が先頭
+        assert "cpsam" in names                                 # cpsam も一覧に残る
+        assert "my_model" in names and "other" in names         # ~/.cellpose/models と gui_models.txt
+        assert "missing_model" not in names and "gui_models.txt" not in names
+        assert names.count("cpsam") == 1 and "cpdino" not in names  # 重複なし・dinov3 がなければ cpdino は出さない
+
+        # 学習に使う画像の一覧（ファイル名と輪郭の数）
+        exp, out = Path(d) / "exp", Path(d) / "set"
+        exp.mkdir()
+        m = np.zeros((20, 20), np.int32)
+        m[2:6, 2:6], m[10:15, 10:15] = 1, 2
+        for i in range(5):
+            tifffile.imwrite(str(exp / f"s{i}.tif"), np.zeros((20, 20), np.uint16))
+            write_seg_npy(exp / f"s{i}_seg.npy", m, exp / f"s{i}.tif")
+            dat = np.load(str(exp / f"s{i}_seg.npy"), allow_pickle=True).item()
+            dat.pop("cellcounter_prefill")
+            np.save(str(exp / f"s{i}_seg.npy"), dat, allow_pickle=True)
+        res = collect_training([exp], out, 0.2, log=lambda x: None)
+        rows = training_images(out)
+        assert len(rows) == res["n_train"] and all(n == 2 for _, n in rows)
+        (out / "training_set.csv").unlink()  # CSV がなくてもマスクから数える
+        assert sorted(training_images(out)) == sorted(rows)
+
+        # 数値の範囲の検証
+        for kw, key in (({"learning_rate": 0}, "learning_rate"), ({"weight_decay": -1}, "weight_decay"),
+                        ({"n_epochs": 0}, "n_epochs")):
+            try:
+                check_train_settings(TrainSettings(train_dir=str(out), model_name="m", **kw), models)
+            except ValueError as e:
+                assert key in str(e)
+            else:
+                raise AssertionError(kw)
+
+
+def test_default_cellpose_model():
+    """Cellpose の既定のモデルを、インストールされた models.py から読む（版で違う）。"""
+    from cellcounter.segmenter import cellpose_builtin_models, default_cellpose_model
+
+    v42 = '''
+MODEL_NAMES = ["cpsam_v2", "cpdino", "cpdino-vitb", "cpsam"]
+
+class CellposeModel():
+    def __init__(self, gpu=False, pretrained_model="cpsam_v2", model_type=None,
+                 diam_mean=None):
+        pass
+'''
+    v40 = '''
+class CellposeModel():
+    def __init__(self, gpu=False, pretrained_model="cpsam", model_type=None):
+        pass
+'''
+    assert default_cellpose_model(v42) == "cpsam_v2"
+    assert cellpose_builtin_models(v42) == ["cpsam_v2", "cpdino", "cpdino-vitb", "cpsam"]
+    assert default_cellpose_model(v40) == "cpsam"
+    assert cellpose_builtin_models(v40)[0] == "cpsam"
+    assert default_cellpose_model("") == "cpsam"   # Cellpose がない・読めない → cpsam
+    try:
+        import cellpose  # noqa: F401
+        from cellpose.models import MODEL_NAMES  # 実物とも合うこと
+
+        assert cellpose_builtin_models() == list(MODEL_NAMES)
+    except ImportError:
+        pass
+
+
 def test_resolve_model():
     from cellcounter.segmenter import resolve_model
 
@@ -583,8 +686,13 @@ def test_cli_train_options():
 
     a = _build_parser().parse_args(["train", "set", "--name", "m1", "--epochs", "5", "--cpu", "--no-install"])
     ts = _train_settings_from_args(a)
-    assert (ts.model_name, ts.n_epochs, ts.use_gpu, ts.install, ts.base_model) == ("m1", 5, False, False, "cpsam")
+    assert (ts.model_name, ts.n_epochs, ts.use_gpu, ts.install) == ("m1", 5, False, False)
+    from cellcounter.segmenter import default_cellpose_model
+
+    assert ts.base_model == default_cellpose_model()  # 出発点の既定は Cellpose の既定
     assert ts.learning_rate == 1e-5 and ts.weight_decay == 0.1
+    ts = _train_settings_from_args(_build_parser().parse_args(["train", "set"]))
+    assert ts.model_name.startswith("cp4_")  # 名前を省略すると Cellpose と同じ形の自動名
     a = _build_parser().parse_args(["evaluate", "t", "--model", "m1", "--compare", "cpsam"])
     assert (a.model, a.compare) == ("m1", "cpsam")
     a = _build_parser().parse_args(["evaluate", "t"])
