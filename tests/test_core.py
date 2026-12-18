@@ -11,7 +11,16 @@ import sys
 import tempfile
 from pathlib import Path
 
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # 画面を出さずに Qt を使う（Cellpose の GUI のテスト）
+try:  # Windows では torch より先に Qt の DLL を読み込まないと、後で QtWidgets が読めなくなる
+    import PySide6.QtWidgets  # noqa: F401
+except Exception:
+    pass
+
 import numpy as np
+import pytest
 from scipy import ndimage as ndi
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -705,3 +714,61 @@ if __name__ == "__main__":
         t()
         print("ok ", t.__name__)
     print(f"{len(tests)} passed")
+
+
+def test_mark_removed_by_real_cellpose_save():
+    """本物の Cellpose の画面で保存すると「未確認」の目印が消え、②で保存済みとして取り込まれる。
+
+    Cellpose（GUI 込み）が入っていない環境では飛ばす。Cellpose の版が上がって保存の仕方が
+    変わったとき（知らない項目を書き残すようになった等）に気づくためのテスト。
+    """
+    import logging
+    import warnings
+
+    QtWidgets = pytest.importorskip("PySide6.QtWidgets", reason="PySide6 がない")
+    cpgui = pytest.importorskip("cellpose.gui.gui", reason="Cellpose の GUI（cellpose[gui]）がない")
+    cpio = pytest.importorskip("cellpose.gui.io")
+    MainW, QApplication = cpgui.MainW, QtWidgets.QApplication
+    import tifffile
+
+    from cellcounter.training import PREFILL_KEY, collect_training, is_prefill, write_seg_npy
+
+    warnings.filterwarnings("ignore")
+    app = QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory() as d:
+        folder = Path(d) / "drafts"
+        folder.mkdir()
+        yy, xx = np.mgrid[:128, :128]
+        masks = np.zeros((128, 128), np.int32)
+        for i, (cy, cx) in enumerate(((30, 30), (30, 90), (90, 40), (95, 95)), start=1):
+            masks[(yy - cy) ** 2 + (xx - cx) ** 2 <= 12 ** 2] = i
+        img = (np.where(masks > 0, 3000, 300) + np.random.default_rng(0).normal(0, 30, masks.shape)).astype(np.uint16)
+        n = 4
+        for name in ("saved", "edited", "draft"):
+            tifffile.imwrite(str(folder / f"{name}.tif"), img)
+            write_seg_npy(folder / f"{name}_seg.npy", masks, folder / f"{name}.tif")
+            assert is_prefill(folder / f"{name}_seg.npy")
+
+        def counts(seg):
+            m = np.load(str(seg), allow_pickle=True).item()["masks"]
+            return len(np.unique(m)) - 1
+
+        # (a) 開いただけでは消えない → Ctrl+S（File > Save masks と同じ処理）で消える。輪郭はそのまま
+        w = MainW(image=str(folder / "saved.tif"), logger=logging.getLogger("cp"))
+        app.processEvents()
+        assert w.ncells == n and is_prefill(folder / "saved_seg.npy")
+        cpio._save_sets(w)
+        assert not is_prefill(folder / "saved_seg.npy") and counts(folder / "saved_seg.npy") == n
+        w.close()
+
+        # (b) 輪郭を 1 つ消すと（Ctrl + クリックと同じ処理）、自動保存で消える
+        w = MainW(image=str(folder / "edited.tif"), logger=logging.getLogger("cp"))
+        app.processEvents()
+        w.remove_cell(1)
+        assert not is_prefill(folder / "edited_seg.npy") and counts(folder / "edited_seg.npy") == n - 1
+        w.close()
+        assert PREFILL_KEY in np.load(str(folder / "draft_seg.npy"), allow_pickle=True).item()
+
+        # ② では保存した 2 枚だけを取り込み、開いていない下書きは使わない
+        res = collect_training([folder], Path(d) / "set", 0.0, log=lambda m: None)
+        assert res["n_train"] == 2 and res["n_prefill"] == 1 and res["prefill"] == ["draft_seg.npy"]
