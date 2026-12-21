@@ -238,6 +238,8 @@ CellCounter/
 2. 同じ番号のタグを付けて push（例: `git tag v2.0.1` → `git push origin v2.0.1`）
 3. GitHub Actions がテスト後に Releases へ zip とリリースノートを公開します。タグと `__version__` が一致しないときは中止されます
 
+GitHub Actions のテストは、このリリースのとき（タグの push）にだけ自動で動きます。ブランチへの push や PR では動きません。リリース前に確かめたいときは、Actions の「Test」から「Run workflow」で手動実行できます（手元では `python -m pytest`）。
+
 ## 注意
 
 - 対応している画像は 2D の tif / png / jpg / bmp（グレースケール・RGB・2ch）です。Z スタックとタイムラプスには対応していません。
