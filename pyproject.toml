@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]   # license = "MIT"（SPDX 形式）に必要
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "cellcounter"
 dynamic = ["version"]   # バージョンは src/cellcounter/__init__.py の __version__ で管理
 description = "Cellpose による細胞セグメンテーション・カウントのバッチ処理ツール（GUI / CLI）"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "BPSE-Lab" }]
 requires-python = ">=3.10"
 dependencies = [
