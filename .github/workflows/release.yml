@@ -101,12 +101,12 @@ jobs:
           echo "EOF" >> $env:GITHUB_OUTPUT
 
       # ---------------------------------------------
-      # ZIP 作成（ソース一式：CellCounter.bat から起動）
+      # ZIP 作成（ソース一式：setup.bat で環境を作り、CellCounter.bat から起動）
       # ---------------------------------------------
       - name: Create zip
         run: |
           New-Item -ItemType Directory -Force publish | Out-Null
-          Copy-Item -Recurse src, CellCounter.bat, pyproject.toml, README.md, LICENSE publish/
+          Copy-Item -Recurse src, tools, CellCounter.bat, setup.bat, pyproject.toml, README.md, LICENSE publish/
           Get-ChildItem publish -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
           7z a -tzip CellCounter-${{ steps.get_version.outputs.version }}.zip .\publish\*
 

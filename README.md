@@ -32,36 +32,28 @@ v1 は C# の GUI から **画像 1 枚ごとに Python を起動し、毎回 Ce
 
 ## セットアップ
 
-既に v1 で使っていた Cellpose 環境（conda の `cellpose` 環境など）があれば、PySide6 を追加するだけで使えます。
+1. CellCounter のフォルダ（Releases の zip を展開したもの）にある **`setup.bat` をダブルクリック** します。
+2. 終わったら **`CellCounter.bat` をダブルクリック** すると GUI が起動します。
 
-```bat
-conda activate cellpose
-pip install PySide6
-```
+`setup.bat` は次のように動きます。**すでに使える環境がある PC では、何も入れず、何も変えません。**
 
-あとは `CellCounter.bat` をダブルクリックすると GUI が起動します。`.venv` → conda の `cellpose` 環境 → `py` → `python` の順に調べ、**Cellpose と PySide6 の両方が入っている** 最初の Python で起動します（足りない環境は `[skip]` と表示して飛ばします）。
+- CellCounter.bat と同じ順（下記）に Python を探し、**Cellpose と PySide6 が揃っていれば**「すでに使える環境があります」と表示して終わります（GPU の種類は問いません）。
+- Cellpose はあるが PySide6 がない環境を見つけたときは、新しく作らずに「この環境に PySide6 だけを追加しますか？」と聞きます（PyTorch・Cellpose には触りません）。
+- どれもなければ、内容を表示して確認してから、**CellCounter フォルダの中に `.venv` を作り**、必要なものを入れます。NVIDIA の GPU があれば CUDA 版の PyTorch を入れます。ダウンロードは数百 MB〜3 GB、数分〜数十分かかります。ほかの Python や conda の環境には何も入れません。
+- 新しく作るには Python 3.10〜3.13（3.12 を推奨）が必要です。ない場合は [python.org](https://www.python.org/downloads/windows/) から入れてください（「py launcher」も入れる）。
 
-起動しない・すぐ閉じる場合は、コマンドプロンプトで `CellCounter.bat debug` を実行するとエラー内容が表示されます。
+| コマンド（コマンドプロンプトで実行） | 内容 |
+|---|---|
+| `setup.bat check` | CellCounter.bat が使う Python と GPU を表示するだけ |
+| `setup.bat use <パス>` | 使う Python を固定する（`python.exe` か環境のフォルダ。`python_path.txt` に保存） |
+| `setup.bat repair` | `.venv` だけを作り直す（確認あり） |
+| `setup.bat --cpu` | NVIDIA の GPU があっても CPU 版の PyTorch で作る |
 
-### 新しく環境を作る場合
+**使う Python の順番**：`python_path.txt` → `.venv`（CellCounter フォルダ）→ conda の `cellpose` 環境 → `py` → `python`。この中で、Cellpose と PySide6 の両方が入っている最初の Python を使います。CellCounter.bat が探さない場所の環境（名前が `cellpose` 以外の conda 環境など）を使うときは、`setup.bat use <パス>` で `python_path.txt` に書いておきます。
 
-```bat
-cd CellCounter
-python -m venv .venv
-.venv\Scripts\activate
-pip install -e .
-rem NVIDIA GPU を使う場合は CUDA 版 PyTorch に入れ替える
-pip uninstall -y torch
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
-```
+**AMD の GPU**（試験的）：`setup.bat` は CPU 版の PyTorch を入れます。AMD の GPU を使う場合は、[AMD の公式手順](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/windows/install-pytorch.html) で ROCm 版の PyTorch を入れてください（対応 GPU は限られます。pip は `.venv\Scripts\python.exe -m pip` として実行）。Cellpose での動作は確認していません。
 
-`pip install -e .` を行うと `cellcounter`（CLI）と `cellcounter-gui`（GUI）のコマンドも使えるようになります。
-
-環境チェック:
-
-```bat
-python -m cellcounter info
-```
+起動しない・すぐ閉じる場合は、コマンドプロンプトで `CellCounter.bat debug` を実行するとエラー内容が表示されます。環境の確認は `setup.bat check`（または `python -m cellcounter info`）で行えます。
 
 ---
 
@@ -216,6 +208,8 @@ cellcounter evaluate D:\retrain\set01\test --model msc_261217 --compare cpsam_v2
 ```
 CellCounter/
 ├── CellCounter.bat          GUI ランチャー
+├── setup.bat                環境づくり（処理本体は tools/setup_env.py）
+├── tools/setup_env.py       使える Python の探索・.venv の作成
 ├── pyproject.toml
 ├── src/cellcounter/
 │   ├── analysis.py          境界除去・計測・輪郭・オーバーレイ（numpy のみ）
@@ -229,7 +223,9 @@ CellCounter/
 │       ├── app.py           PySide6 GUI（解析タブ）
 │       ├── train_tab.py     学習タブ（① 書き出し ② 整理 ③ 学習 ④ 評価）
 │       └── worker.py        解析用の子プロセス（GUI が固まらず、即時停止も可能）
-└── tests/test_core.py       Cellpose 不要のテスト（スタブモデルで処理全体を確認）
+└── tests/
+    ├── test_core.py         Cellpose 不要のテスト（スタブモデルで処理全体を確認）
+    └── test_setup.py        setup.bat の判断（既存の環境を変えないこと など）
 ```
 
 テスト: `python -m pytest` または `python tests/test_core.py`

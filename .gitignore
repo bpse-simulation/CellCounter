@@ -18,3 +18,6 @@ results/
 
 # GUI の前回設定（フォルダのパスなど個人の情報を含む）
 gui_settings.json
+
+# setup.bat use で作る、使う Python の指定（PC ごとに違う）
+python_path.txt
