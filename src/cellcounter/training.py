@@ -533,6 +533,53 @@ def eval_pairs(test_dir: Path) -> tuple[list[tuple[Path, Path]], list[str]]:
     return pairs, skipped
 
 
+def pixel_hash(path: Path) -> str:
+    """画像の画素の中身から作る指紋（ファイル名・形式・圧縮が違っても、画素が同じなら同じ値）。"""
+    a = np.ascontiguousarray(read_image(path))
+    h = hashlib.sha1(f"{a.shape}{a.dtype.str}".encode())
+    h.update(a.tobytes())
+    return h.hexdigest()
+
+
+def training_image_dirs(test_dir: Path, train_dirs: Sequence[str | Path] = ()) -> list[Path]:
+    """学習に使った画像があるフォルダ。
+
+    train_dirs には学習用フォルダ（②で作るフォルダ。中の train/ を見る）か、画像のフォルダそのものを渡す。
+    評価するフォルダが「学習用フォルダ\\test」なら、隣の train/ も自動で加える。
+    """
+    out: list[Path] = []
+    cands = [Path(d) for d in train_dirs if d]
+    if test_dir.name.lower() == "test":
+        cands.append(test_dir.parent)
+    for d in cands:
+        d = d / "train" if (d / "train").is_dir() else d
+        if d.is_dir() and d.resolve() != test_dir.resolve() and d.resolve() not in [o.resolve() for o in out]:
+            out.append(d)
+    return out
+
+
+def find_training_overlap(images: Sequence[Path], train_dirs: Sequence[Path]) -> list[tuple[str, str]]:
+    """評価用の画像のうち、学習用の画像と画素が同じもの：[(評価用の名前, 学習用の名前), ...]。"""
+    known: dict[str, str] = {}
+    for d in train_dirs:
+        for p in list_images(d):
+            try:
+                known.setdefault(pixel_hash(p), p.name)
+            except Exception:
+                pass  # 読めない画像は比べない
+    if not known:
+        return []
+    hits = []
+    for p in images:
+        try:
+            h = pixel_hash(p)
+        except Exception:
+            continue
+        if h in known:
+            hits.append((p.name, known[h]))
+    return hits
+
+
 def count_diff(true_n: int, pred_n: int) -> tuple[int, float | str]:
     """(差, 差%)。差 = モデル − 正解。正解が 0 個なら % は空欄。"""
     d = pred_n - true_n
@@ -550,14 +597,18 @@ def _safe(name: str) -> str:
 def evaluate_models(test_dir: str | Path, models: Sequence[str], s: Settings | None = None,
                     segmenter_factory: Callable | None = None, out_dir: str | Path | None = None,
                     log: Log = print, on_row: Callable[[dict], None] | None = None,
-                    should_stop: Callable[[], bool] = lambda: False, save_overlay: bool = True) -> dict:
+                    should_stop: Callable[[], bool] = lambda: False, save_overlay: bool = True,
+                    train_dirs: Sequence[str | Path] = ()) -> dict:
     """正解付き画像をモデルで数え、正解の個数と比べる（合否の判定はしない）。
 
     - 正解は <名前>_masks.tif か、Cellpose で保存した <名前>_seg.npy（下書きの目印がないもの）
     - 境界細胞除去は行わない（正解も画像全体の細胞を描いているため）
     - 結果は <test_dir>/evaluation/ に evaluation.csv（画像ごと）と evaluation_summary.csv（合計）、
       モデルごとの輪郭の重ね画像 <名前>__<モデル>.png、正解の重ね画像 <名前>__truth.png
-    戻り値: {"summaries": [...], "out_dir": Path, "skipped": [...], "status": "completed" | "cancelled"}
+    - 学習に使った画像（train_dirs と、test_dir が「学習用フォルダ\\test」なら隣の train/）と画素が同じ画像が
+      評価用にあれば、知らせる（止めはしない。学習に使った画像では、実際より良い数字が出るため）
+    戻り値: {"summaries": [...], "out_dir": Path, "skipped": [...], "status": "completed" | "cancelled",
+            "overlap": [(評価用の名前, 学習用の名前), ...], "overlap_checked": 調べたかどうか}
     """
     from .analysis import make_overlay
     from .imagefile import write_png
@@ -570,6 +621,15 @@ def evaluate_models(test_dir: str | Path, models: Sequence[str], s: Settings | N
             "（画像と同じフォルダに、Cellpose で保存した <名前>_seg.npy か <名前>_masks.tif が必要です）")
     if skipped:
         log(f"正解がない（または下書きのまま）ため対象外: {len(skipped)} 枚")
+    tdirs = training_image_dirs(test_dir, train_dirs)
+    overlap = find_training_overlap([img for img, _ in pairs], tdirs) if tdirs else []
+    if not tdirs:
+        log("学習用の画像のフォルダが分からないため、学習に使った画像が混ざっていないかは確かめていません")
+    elif overlap:
+        log(f"注意: 学習に使った画像が {len(overlap)} 枚含まれています（数字が実際より良く出ます）: "
+            + ", ".join(e if e == t else f"{e}（学習用の {t}）" for e, t in overlap))
+    else:
+        log("学習に使った画像は含まれていません（" + ", ".join(str(d) for d in tdirs) + " と比べました）")
     s = s or Settings()
     if segmenter_factory is None:
         from .segmenter import CellposeSegmenter
@@ -624,7 +684,8 @@ def evaluate_models(test_dir: str | Path, models: Sequence[str], s: Settings | N
 
     _write_csv(out / "evaluation.csv", EVAL_HEADER, rows)
     _write_csv(out / "evaluation_summary.csv", EVAL_SUMMARY_HEADER, summaries)
-    return {"summaries": summaries, "out_dir": out, "skipped": skipped, "status": status}
+    return {"summaries": summaries, "out_dir": out, "skipped": skipped, "status": status,
+            "overlap": overlap, "overlap_checked": bool(tdirs)}
 
 
 def _write_csv(path: Path, header: list[str], rows: list[dict]) -> None:

@@ -525,6 +525,43 @@ def test_evaluate_models_counts_only():
         assert res["status"] == "cancelled" and res["summaries"][0]["Images"] == 1
 
 
+def test_evaluate_warns_about_training_images():
+    """学習に使った画像（画素が同じなら名前・圧縮が違っても）が評価用にあれば知らせる。止めはしない。"""
+    import tifffile
+
+    from cellcounter.training import evaluate_models, find_training_overlap, training_image_dirs
+
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        test = _eval_folder(d)
+        root = d / "学習用"
+        (root / "train").mkdir(parents=True)
+        a = tifffile.imread(str(test / "a.tif"))
+        tifffile.imwrite(str(root / "train" / "renamed.tif"), a, compression="zlib")  # 名前と圧縮が違う同じ画像
+        tifffile.imwrite(str(root / "train" / "renamed_masks.tif"), np.zeros_like(a))  # 正解は比べない
+        tifffile.imwrite(str(root / "train" / "other.tif"), synthetic_image(centers=((30, 30),)))
+        logs = []
+        res = evaluate_models(test, ["good"], log=logs.append, segmenter_factory=lambda st: StubSegmenter(),
+                              train_dirs=[root], save_overlay=False)
+        assert res["status"] == "completed" and res["overlap_checked"]
+        assert res["overlap"] == [("a.tif", "renamed.tif")]   # 正解のない c・e は評価しないので対象外
+        assert any("学習に使った画像が 1 枚" in m for m in logs)
+        assert res["summaries"][0]["Images"] == 2              # 評価そのものは続ける
+
+        # 学習用の画像のフォルダが分からないとき：調べずに、その旨だけ知らせる
+        logs.clear()
+        res = evaluate_models(test, ["good"], log=logs.append, segmenter_factory=lambda st: StubSegmenter(),
+                              save_overlay=False)
+        assert res["overlap"] == [] and not res["overlap_checked"]
+        assert any("確かめていません" in m for m in logs)
+
+        # 「学習用フォルダ\test」を評価するときは、隣の train/ を自動で見る
+        (root / "test").mkdir()
+        assert training_image_dirs(root / "test") == [root / "train"]
+        assert training_image_dirs(test, [root / "train", root]) == [root / "train"]  # 重複は 1 つに
+        assert find_training_overlap([test / "b.tif"], [root / "train"]) == []
+
+
 def test_evaluate_without_truth_fails():
     import tifffile
 

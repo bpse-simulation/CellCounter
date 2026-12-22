@@ -193,7 +193,8 @@ class TrainTab(QWidget):
         f4 = QFormLayout(g4)
         f4.addRow(_hint("正解付きの画像をモデルで数え、正解の個数と並べます（「評価する」→ 右の表）。"
                         "②のテスト用フォルダ（学習用フォルダ\\test）か、別に用意した評価用のフォルダ"
-                        "（画像と同じフォルダに <名前>_seg.npy または <名前>_masks.tif）を選びます。"))
+                        "（画像と同じフォルダに <名前>_seg.npy または <名前>_masks.tif）を選びます。"
+                        "③の学習用フォルダの画像と同じ画像が混ざっていれば、警告が出ます。"))
         self.ed_ev_dir, row = self._path_row(title="正解付き画像のフォルダを選択")
         f4.addRow("正解付きフォルダ", row)
         self.ed_ev_model, row = self._path_row(folder=False, title="モデルを選択")
@@ -456,9 +457,13 @@ class TrainTab(QWidget):
         self.table.setHorizontalHeaderItem(2, QTableWidgetItem(self.eval_labels[0]))
         if len(models) > 1:
             self.table.setHorizontalHeaderItem(5, QTableWidgetItem(self.eval_labels[1]))
+        self.lb_eval.setTextFormat(Qt.TextFormat.PlainText)
         self.lb_eval.setText("評価中…（差 = モデル − 正解）")
         self.log(f"④ 評価を開始: {', '.join(self.eval_labels)}")
-        self._run("evaluate", {"settings": self._settings_dict(), "test_dir": str(d), "models": models},
+        # ③の学習用フォルダの画像（学習に使った画像）が評価用に混ざっていないかも調べる
+        train_dirs = [t for t in [self.ed_tr_dir.text().strip()] if t]
+        self._run("evaluate", {"settings": self._settings_dict(), "test_dir": str(d), "models": models,
+                               "train_dirs": train_dirs},
                   "評価中…", d / EVAL_DIR)
 
     def _stop(self):
@@ -608,7 +613,19 @@ class TrainTab(QWidget):
         text = "　".join(parts)
         if r["skipped"]:
             text += f"\n正解がない（または下書きのまま）ため対象外: {len(r['skipped'])} 枚"
-        self.lb_eval.setText(text + "\n差 = モデル − 正解（＋ は数え過ぎ、− は数え漏れ）。行をダブルクリックで輪郭の重ね画像を開きます")
+        text += "\n差 = モデル − 正解（＋ は数え過ぎ、− は数え漏れ）。行をダブルクリックで輪郭の重ね画像を開きます"
+        ov = r.get("overlap") or []
+        if ov:  # 学習に使った画像が評価用に混ざっている：表の上に赤字で知らせる
+            import html
+            names = ", ".join(e for e, _ in ov[:5]) + (" ほか" if len(ov) > 5 else "")
+            warn = (f"注意: 学習に使った画像が {len(ov)} 枚含まれています（{names}）。"
+                    "その画像では実際より良い数字が出ます")
+            self.lb_eval.setTextFormat(Qt.TextFormat.RichText)
+            self.lb_eval.setText(f"<b style='color:#c0392b'>{html.escape(warn)}</b><br>"
+                                 + html.escape(text).replace("\n", "<br>"))
+        else:
+            self.lb_eval.setTextFormat(Qt.TextFormat.PlainText)
+            self.lb_eval.setText(text)
         self.out_dir = Path(r["out_dir"])
         self.log(f"④ 評価完了: {r['out_dir']}（evaluation.csv, evaluation_summary.csv, 重ね画像）")
 
