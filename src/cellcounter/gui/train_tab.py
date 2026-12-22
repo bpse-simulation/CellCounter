@@ -113,7 +113,8 @@ class TrainTab(QWidget):
         g2 = QGroupBox("② 学習用に整理する")
         f2 = QFormLayout(g2)
         f2.addRow(_hint("Cellpose で保存した輪郭（<名前>_seg.npy）がある画像フォルダを選び、「整理する」→ ③へ。"
-                        "保存していない下書きは使いません。一部をテスト用に取り分け、④の評価に使います。"))
+                        "保存していない下書きは使いません。一部をテスト用に取り分け、④の評価に使います。"
+                        "評価用の画像を別に用意しているときは、テストの割合を 0 にします（評価用の画像はこのフォルダに入れない）。"))
         self.ed_col_in, row = self._path_row(title="正解付き画像のフォルダを選択")
         f2.addRow("正解付きフォルダ", row)
         self.ed_col_out, row = self._path_row(title="学習用フォルダを選択")
@@ -123,7 +124,8 @@ class TrainTab(QWidget):
         self.sp_test.setRange(0, 0.5)
         self.sp_test.setSingleStep(0.05)
         self.sp_test.setValue(0.2)
-        self.sp_test.setToolTip("テスト用に取り分ける割合（学習には使わず、④の評価に使う）。既定 0.2")
+        self.sp_test.setToolTip("テスト用に取り分ける割合（学習には使わず、④の評価に使う）。既定 0.2。"
+                               "評価用の画像を別に用意しているときは 0（全部を学習に使う）")
         f2.addRow("テストの割合", self.sp_test)
         self.btn_collect = QPushButton("整理する")
         self.btn_collect.clicked.connect(self._collect)
@@ -190,7 +192,8 @@ class TrainTab(QWidget):
         g4 = QGroupBox("④ 評価する（学習しなくても使えます）")
         f4 = QFormLayout(g4)
         f4.addRow(_hint("正解付きの画像をモデルで数え、正解の個数と並べます（「評価する」→ 右の表）。"
-                        "②のテスト用フォルダ（学習用フォルダ\\test）を使うと、学習に使っていない画像で確かめられます。"))
+                        "②のテスト用フォルダ（学習用フォルダ\\test）か、別に用意した評価用のフォルダ"
+                        "（画像と同じフォルダに <名前>_seg.npy または <名前>_masks.tif）を選びます。"))
         self.ed_ev_dir, row = self._path_row(title="正解付き画像のフォルダを選択")
         f4.addRow("正解付きフォルダ", row)
         self.ed_ev_model, row = self._path_row(folder=False, title="モデルを選択")
