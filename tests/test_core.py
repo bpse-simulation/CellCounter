@@ -490,6 +490,35 @@ def _eval_folder(d: Path) -> Path:
     return test
 
 
+def test_count_metrics_by_hand():
+    from cellcounter.training import count_metrics
+
+    # 正解 y = [100, 200, 0]、モデル ŷ = [90, 220, 5]
+    m = count_metrics([100, 200, 0], [90, 220, 5])
+    # RMSE = sqrt((10² + 20² + 5²) / 3) = sqrt(175) = 13.2288
+    assert m["RMSE"] == 13.23
+    # PE（正解 0 個は除く）= [+0.1, −0.1] → RMSPE 10%、平均 0%、SD 10%
+    assert m["PE_Images"] == 2
+    assert (m["RMSPE_pct"], m["MeanPE_pct"], m["SDPE_pct"]) == (10.0, 0.0, 10.0)
+    # 傾き = Σyŷ/Σy² = (9000 + 44000) / 50000 = 1.06
+    assert m["Slope0"] == 1.06
+    # R² = 1 − Σ(ŷ − 1.06y)² / Σŷ² = 1 − (16² + 8² + 5²) / (90² + 220² + 5²) = 1 − 345/56525
+    assert m["R2_0"] == round(1 - 345 / 56525, 4)
+
+    m = count_metrics([100, 50, 80], [90, 60, 80])  # PE = [0.1, −0.2, 0]
+    pe = np.array([0.1, -0.2, 0.0])
+    assert m["MeanPE_pct"] == round(pe.mean() * 100, 2) and m["SDPE_pct"] == round(pe.std() * 100, 2)
+    assert abs(m["RMSPE_pct"] ** 2 - (m["MeanPE_pct"] ** 2 + m["SDPE_pct"] ** 2)) < 0.5  # RMSPE² = 平均² + SD²（四捨五入の分だけずれる）
+    # 切片 0 の R² は numpy の lstsq（原点を通る回帰）と、Excel の定義（非中心化の全平方和）で一致する
+    x, yh = np.array([100, 50, 80.0]), np.array([90, 60, 80.0])
+    b, res, *_ = np.linalg.lstsq(x[:, None], yh, rcond=None)
+    assert m["Slope0"] == round(float(b[0]), 4) and m["R2_0"] == round(1 - float(res[0]) / float(yh @ yh), 4)
+
+    m = count_metrics([0, 0], [1, 0])  # 全部 0 個：PE も傾きも出せない
+    assert m["PE_Images"] == 0 and m["RMSPE_pct"] == "" and m["Slope0"] == "" and m["RMSE"] == round(0.5 ** 0.5, 2)
+    assert count_metrics([], [])["RMSE"] == ""
+
+
 def test_evaluate_models_counts_only():
     from cellcounter.training import EVAL_DIR, EVAL_HEADER, evaluate_models
 
@@ -509,6 +538,8 @@ def test_evaluate_models_counts_only():
         assert by["good"]["Images"] == 2 and by["good"]["TrueTotal"] == 3 and by["good"]["Diff"] == 0
         assert by["over"]["PredTotal"] == 5 and by["over"]["Diff"] == 2 and by["over"]["Diff_pct"] == 66.7
         assert by["over"]["MeanAbsDiff_pct"] == 75.0  # (1/2 + 1/1) / 2
+        assert by["good"]["RMSE"] == 0 and by["good"]["Slope0"] == 1 and by["good"]["R2_0"] == 1
+        assert by["over"]["RMSE"] == 1.0 and by["over"]["MeanPE_pct"] == -75.0
         assert len(got) == 4 and got[0]["Model"] == "good"
         out = test / EVAL_DIR
         rows = list(csv.DictReader(open(out / "evaluation.csv", encoding="utf-8-sig")))
