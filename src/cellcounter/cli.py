@@ -173,7 +173,7 @@ def _cmd_evaluate(a) -> int:
               f"PE の SD {f('SDPE_pct', '%')}, 傾き（切片 0）{f('Slope0')}, R²（切片 0）{f('R2_0')}")
         if r["PE_Images"] < r["Images"]:
             print(f"    正解が 0 個の画像 {r['Images'] - r['PE_Images']} 枚は RMSPE・平均 PE・PE の SD から除外")
-    print("PE = (正解 − モデル) / 正解（＋ は数え漏れ）。詳しくは README の④")
+    print("PE = (モデル − 正解) / 正解（＋ は数え過ぎ）。詳しくは README の④")
     if res["overlap"]:
         print(f"注意: 学習に使った画像が {len(res['overlap'])} 枚含まれています（その画像では実際より良い数字が出ます）")
     print(f"結果: {res['out_dir']}（evaluation.csv, evaluation_summary.csv, 輪郭の重ね画像）")

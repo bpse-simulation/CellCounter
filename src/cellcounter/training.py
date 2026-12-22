@@ -723,7 +723,8 @@ def count_metrics(true_counts: Sequence[int], pred_counts: Sequence[int]) -> dic
     """画像ごとの個数から、一致の指標を計算する（y = 正解（手動）、ŷ = モデル（自動））。
 
     - RMSE（個）     = sqrt(mean((y − ŷ)²))
-    - PE             = (y − ŷ) / y（＋ は数え漏れ、− は数え過ぎ）。正解 0 個の画像は PE が出せないので除く
+    - PE             = (ŷ − y) / y（＋ は数え過ぎ、− は数え漏れ。差 = モデル − 正解 と同じ向き）。
+                       正解 0 個の画像は PE が出せないので除く（2.3.0 は (y − ŷ) / y で、符号が逆だった）
     - RMSPE（%）     = sqrt(mean(PE²))、平均 PE（%）、PE の SD（%、n で割る）→ RMSPE² = 平均PE² + SD²
     - 傾き（切片 0） = Σ y·ŷ / Σ y²（横軸 正解、縦軸 モデルの原点を通る直線。1 なら比例して一致）
     - R²（切片 0）   = 1 − Σ(ŷ − 傾き·y)² / Σ ŷ²（Excel の近似曲線で切片を 0 にしたときと同じ定義）
@@ -739,7 +740,7 @@ def count_metrics(true_counts: Sequence[int], pred_counts: Sequence[int]) -> dic
     ok = y > 0
     out["PE_Images"] = int(ok.sum())
     if ok.any():
-        pe = (y[ok] - yh[ok]) / y[ok]
+        pe = (yh[ok] - y[ok]) / y[ok]
         out["RMSPE_pct"] = round(float(np.sqrt(np.mean(pe ** 2))) * 100, 2)
         out["MeanPE_pct"] = round(float(np.mean(pe)) * 100, 2)
         out["SDPE_pct"] = round(float(np.std(pe)) * 100, 2)  # ddof=0（n で割る）
