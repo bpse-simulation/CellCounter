@@ -490,6 +490,30 @@ def _eval_folder(d: Path) -> Path:
     return test
 
 
+def test_save_seg_keeps_confirmed_outlines():
+    """解析で _seg.npy を保存しても、人が確認した輪郭（目印のない _seg.npy）は上書きしない。"""
+    from cellcounter.pipeline import _save_seg
+    from cellcounter.training import PREFILL_KEY
+
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        img = np.zeros((20, 20), np.uint8)
+        masks = np.zeros((20, 20), np.uint16)
+        masks[2:5, 2:5] = 1
+        truth = np.zeros((20, 20), np.uint16)
+        truth[10:15, 10:15] = 7
+        np.save(str(d / "a_seg.npy"), {"masks": truth}, allow_pickle=True)                   # 確認済み
+        np.save(str(d / "b_seg.npy"), {"masks": truth, PREFILL_KEY: True}, allow_pickle=True)  # 下書き
+        logs = []
+        for name in ("a", "b"):
+            _save_seg(d, d / f"{name}.tif", img, masks, None, logs.append)
+        a = np.load(str(d / "a_seg.npy"), allow_pickle=True).item()
+        b = np.load(str(d / "b_seg.npy"), allow_pickle=True).item()
+        assert PREFILL_KEY not in a and np.array_equal(a["masks"], truth)  # そのまま
+        assert b[PREFILL_KEY] and np.array_equal(np.asarray(b["masks"]), masks)  # 下書きは新しい結果に
+        assert any("上書きしません" in m for m in logs)
+
+
 def test_read_truth_counts_formats():
     from cellcounter.training import TruthCsvError, read_truth_counts
 

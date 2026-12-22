@@ -1,7 +1,7 @@
 """「学習」タブ：Cellpose の再学習（① 下書きを作る（任意）→ ② 学習用に整理 → ③ 学習 → ④ 評価）。
 
 各作業は解析と同じく子プロセス（worker.train_task_entry）で実行するので、GUI は固まらず、停止もできる。
-④ の評価は、学習しなくても単独で使える（正解付き画像のフォルダとモデルを選ぶだけ）。
+④ の評価は、学習しなくても単独で使える（評価する画像のフォルダとモデルを選ぶだけ）。
 """
 from __future__ import annotations
 
@@ -202,14 +202,16 @@ class TrainTab(QWidget):
         # ④ 評価
         g4 = QGroupBox("④ 評価する（学習しなくても使えます）")
         f4 = QFormLayout(g4)
-        f4.addRow(_hint("正解付きの画像をモデルで数え、正解の個数と並べます（「評価する」→ 右の表）。"
-                        "②のテスト用フォルダ（学習用フォルダ\\test）か、別に用意した評価用のフォルダ"
-                        "（画像と同じフォルダに <名前>_seg.npy または <名前>_masks.tif）を選びます。"
+        f4.addRow(_hint("画像をモデルで数え、正解の個数と並べます（「評価する」→ 右の表）。"
+                        "評価する画像のフォルダには、②のテスト用フォルダ（学習用フォルダ\\test）か、別に用意した"
+                        "評価用のフォルダを選びます。正解は、画像と同じフォルダの <名前>_seg.npy / <名前>_masks.tif か、"
+                        "下の「正解の個数」の CSV（輪郭がなく、画像ごとの個数だけがあるとき。フォルダは画像だけで可）。"
                         "③の学習用フォルダの画像と同じ画像が混ざっていれば、警告が出ます。"
-                        "表の合計の下に RMSE・RMSPE・平均 PE・PE の SD・傾き・R² が出ます（合否の判定はしません）。"
-                        "輪郭がなく、画像ごとの細胞の個数だけがあるときは「正解の個数」に CSV を指定します。"))
-        self.ed_ev_dir, row = self._path_row(title="正解付き画像のフォルダを選択")
-        f4.addRow("正解付きフォルダ", row)
+                        "表の合計の下に RMSE・RMSPE・平均 PE・PE の SD・傾き・R² が出ます（合否の判定はしません）。"))
+        self.ed_ev_dir, row = self._path_row(title="評価する画像のフォルダを選択")
+        self.ed_ev_dir.setToolTip("評価する画像のフォルダ（直下の画像を使います）。正解は、同じフォルダの "
+                                  "<名前>_seg.npy / <名前>_masks.tif か、「正解の個数」の CSV。結果はこのフォルダの evaluation に保存")
+        f4.addRow("評価する画像のフォルダ", row)
         self.ed_ev_csv, row = self._path_row(folder=False, title="正解の個数のファイル（CSV）を選択",
                                              filt="CSV (*.csv *.txt *.tsv);;すべてのファイル (*)")
         self.ed_ev_csv.setPlaceholderText("空欄 = 輪郭のファイル（_seg.npy / _masks.tif）から数える")
@@ -457,7 +459,7 @@ class TrainTab(QWidget):
     def _evaluate(self):
         if not self._ready():
             return
-        d = self._need_dir(self.ed_ev_dir, "正解付きフォルダ")
+        d = self._need_dir(self.ed_ev_dir, "評価する画像のフォルダ")
         if d is None:
             return
         truth_csv = self.ed_ev_csv.text().strip()

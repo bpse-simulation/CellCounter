@@ -66,8 +66,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="できたモデルを ~/.cellpose/models にコピーしない")
     t.add_argument("--dry-run", action="store_true", help="学習のコマンドを表示するだけ")
 
-    v = sub.add_parser("evaluate", help="正解付きの画像をモデルで数え、正解の個数と比べる")
-    v.add_argument("test_dir", help="画像と正解（Cellpose で保存した <名前>_seg.npy か <名前>_masks.tif）があるフォルダ")
+    v = sub.add_parser("evaluate", help="画像をモデルで数え、正解の個数（輪郭のファイルか、個数の CSV）と比べる")
+    v.add_argument("test_dir", help="評価する画像のフォルダ。正解は同じフォルダの <名前>_seg.npy / <名前>_masks.tif か、--truth-csv")
     v.add_argument("--model", default="", help="評価するモデル（省略すると Cellpose の既定。4.2 以降は cpsam_v2）")
     v.add_argument("--compare", help="比較用のモデル（任意。例: cpsam_v2）")
     v.add_argument("--config", help="推論の設定 JSON（解析結果の settings.json も可）")
