@@ -938,3 +938,34 @@ def test_mark_removed_by_real_cellpose_save():
         # ② では保存した 2 枚だけを取り込み、開いていない下書きは使わない
         res = collect_training([folder], Path(d) / "set", 0.0, log=lambda m: None)
         assert res["n_train"] == 2 and res["n_prefill"] == 1 and res["prefill"] == ["draft_seg.npy"]
+
+
+def test_eval_table_columns_resizable():
+    """④の評価の表は、列の幅を手で変えられ（Interactive）、手で変えるまでは内容に合わせて広がる。"""
+    QtWidgets = pytest.importorskip("PySide6.QtWidgets", reason="PySide6 がない")
+    from cellcounter.gui.app import MainWindow
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    w = MainWindow()
+    try:
+        tab = w.train_tab
+        hh = tab.table.horizontalHeader()
+        Mode = QtWidgets.QHeaderView.ResizeMode
+        assert all(hh.sectionResizeMode(c) == Mode.Interactive for c in range(tab.table.columnCount()))
+        tab.resize(1200, 700)
+        tab.eval_labels = ["m"]
+        tab._fit_columns(force=True)
+        long_name = "とても長いファイル名_" * 6 + ".tif"
+        tab._add_eval_row({"Model": "m", "FileName": long_name, "TrueCount": 10, "PredCount": 12,
+                           "Diff": 2, "Diff_pct": 20.0})
+        assert hh.sectionSize(0) >= tab.table.sizeHintForColumn(0)  # 手で変えるまでは内容に合わせる
+        hh.resizeSection(0, 80)  # 手で狭める
+        assert not tab._auto_fit
+        tab._add_eval_row({"Model": "m", "FileName": "b.tif", "TrueCount": 5, "PredCount": 5,
+                           "Diff": 0, "Diff_pct": 0.0})
+        assert hh.sectionSize(0) == 80  # 行が増えても手で決めた幅のまま
+        tab._fit_columns(force=True)  # 右クリックの「列の幅を内容に合わせる」
+        assert tab._auto_fit and hh.sectionSize(0) >= tab.table.sizeHintForColumn(0)
+    finally:
+        w.deleteLater()
+        app.processEvents()
