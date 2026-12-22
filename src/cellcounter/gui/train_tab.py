@@ -25,6 +25,16 @@ from ..training import available_models, default_model_name, training_images
 from . import worker
 
 EVAL_COLUMNS = ["ファイル", "正解", "モデル", "差", "差 %", "比較モデル", "差", "差 %"]
+# 合計の下に並べる指標（列名、表の見出し、桁、説明）。値は各モデルの「モデル」「比較モデル」の列に出す
+EVAL_METRICS = [
+    ("RMSE", "RMSE（個）", 2, "誤差の大きさ（個）。sqrt(平均((正解 − モデル)²))。大きな外れが強く効きます"),
+    ("RMSPE_pct", "RMSPE（%）", 2, "誤差の大きさ（%）。sqrt(平均(PE²))、PE = (正解 − モデル) / 正解"),
+    ("MeanPE_pct", "平均 PE（%）", 2, "系統的な偏り。PE の平均。＋ は数え漏れ（少なく数える）、− は数え過ぎの傾向"),
+    ("SDPE_pct", "PE の SD（%）", 2, "画像間の安定性。PE の標準偏差（n で割る）。RMSPE² = 平均PE² + SD²"),
+    ("Slope0", "傾き（切片 0）", 4, "系統的な偏り。横軸 正解・縦軸 モデルの、原点を通る直線の傾き。1 なら比例して一致、"
+                                  "1 より大きいと数え過ぎ"),
+    ("R2_0", "R²（切片 0）", 4, "直線的な追従性。原点を通る直線への当てはまり（Excel の近似曲線で切片を 0 にしたときと同じ）"),
+]
 
 
 def _hint(text: str) -> QLabel:
@@ -194,7 +204,8 @@ class TrainTab(QWidget):
         f4.addRow(_hint("正解付きの画像をモデルで数え、正解の個数と並べます（「評価する」→ 右の表）。"
                         "②のテスト用フォルダ（学習用フォルダ\\test）か、別に用意した評価用のフォルダ"
                         "（画像と同じフォルダに <名前>_seg.npy または <名前>_masks.tif）を選びます。"
-                        "③の学習用フォルダの画像と同じ画像が混ざっていれば、警告が出ます。"))
+                        "③の学習用フォルダの画像と同じ画像が混ざっていれば、警告が出ます。"
+                        "表の合計の下に RMSE・RMSPE・平均 PE・PE の SD・傾き・R² が出ます（合否の判定はしません）。"))
         self.ed_ev_dir, row = self._path_row(title="正解付き画像のフォルダを選択")
         f4.addRow("正解付きフォルダ", row)
         self.ed_ev_model, row = self._path_row(folder=False, title="モデルを選択")
@@ -606,14 +617,29 @@ class TrainTab(QWidget):
             self._set(i, base, s["PredTotal"], bold=True)
             self._set(i, base + 1, f"{s['Diff']:+d}", bold=True)
             self._set(i, base + 2, f"{s['Diff_pct']:+.1f}" if s["Diff_pct"] != "" else "-", bold=True)
-        parts = [f"{s['Model']}: 正解 {s['TrueTotal']} 個に対して {s['PredTotal']} 個"
+        for key, title, digits, tip in EVAL_METRICS:
+            i = self.table.rowCount()
+            self.table.insertRow(i)
+            self._set(i, 0, title)
+            self.table.item(i, 0).setToolTip(tip)
+            for k, s in enumerate(sums[:2]):
+                v = s.get(key, "")
+                self._set(i, 2 if k == 0 else 5, f"{v:.{digits}f}" if v != "" else "-")
+                item = self.table.item(i, 2 if k == 0 else 5)
+                item.setToolTip(tip)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        parts =[f"{s['Model']}: 正解 {s['TrueTotal']} 個に対して {s['PredTotal']} 個"
                  f"（差 {s['Diff']:+d} 個" + (f", {s['Diff_pct']:+.1f}%" if s["Diff_pct"] != "" else "")
                  + (f", 画像ごとの差の平均 {s['MeanAbsDiff_pct']}%" if s["MeanAbsDiff_pct"] != "" else "")
                  + f"）{s['Seconds']} 秒" for s in sums]
         text = "　".join(parts)
         if r["skipped"]:
             text += f"\n正解がない（または下書きのまま）ため対象外: {len(r['skipped'])} 枚"
-        text += "\n差 = モデル − 正解（＋ は数え過ぎ、− は数え漏れ）。行をダブルクリックで輪郭の重ね画像を開きます"
+        n0 = sums[0]["Images"] - sums[0].get("PE_Images", sums[0]["Images"])
+        if n0:
+            text += f"\n正解が 0 個の画像 {n0} 枚は、RMSPE・平均 PE・PE の SD から除きました"
+        text += ("\n差 = モデル − 正解（＋ は数え過ぎ、− は数え漏れ）。PE = (正解 − モデル) / 正解（＋ は数え漏れ）。"
+                 "指標の意味は名前にマウスを重ねると出ます。画像の行をダブルクリックで輪郭の重ね画像を開きます")
         ov = r.get("overlap") or []
         if ov:  # 学習に使った画像が評価用に混ざっている：表の上に赤字で知らせる
             import html
@@ -631,7 +657,7 @@ class TrainTab(QWidget):
 
     def _open_overlay(self, index):
         name = self.table.item(index.row(), 0).text() if self.table.item(index.row(), 0) else ""
-        if not self.out_dir or name == "合計":
+        if not self.out_dir or name == "合計" or name in {t for _, t, _, _ in EVAL_METRICS}:
             return
         from ..training import _safe
 

@@ -500,7 +500,8 @@ def kill_tree(pid: int) -> None:
 # ---------------------------------------------------------------- 5. 評価（個数だけ）
 EVAL_HEADER = ["Model", "FileName", "TrueCount", "PredCount", "Diff", "Diff_pct"]
 EVAL_SUMMARY_HEADER = ["Model", "Images", "TrueTotal", "PredTotal", "Diff", "Diff_pct",
-                       "MeanAbsDiff_pct", "Seconds"]
+                       "MeanAbsDiff_pct", "RMSE", "RMSPE_pct", "MeanPE_pct", "SDPE_pct",
+                       "Slope0", "R2_0", "PE_Images", "Seconds"]
 EVAL_DIR = "evaluation"
 
 
@@ -584,6 +585,40 @@ def count_diff(true_n: int, pred_n: int) -> tuple[int, float | str]:
     """(差, 差%)。差 = モデル − 正解。正解が 0 個なら % は空欄。"""
     d = pred_n - true_n
     return d, (round(d / true_n * 100, 1) if true_n else "")
+
+
+def count_metrics(true_counts: Sequence[int], pred_counts: Sequence[int]) -> dict:
+    """画像ごとの個数から、一致の指標を計算する（y = 正解（手動）、ŷ = モデル（自動））。
+
+    - RMSE（個）     = sqrt(mean((y − ŷ)²))
+    - PE             = (y − ŷ) / y（＋ は数え漏れ、− は数え過ぎ）。正解 0 個の画像は PE が出せないので除く
+    - RMSPE（%）     = sqrt(mean(PE²))、平均 PE（%）、PE の SD（%、n で割る）→ RMSPE² = 平均PE² + SD²
+    - 傾き（切片 0） = Σ y·ŷ / Σ y²（横軸 正解、縦軸 モデルの原点を通る直線。1 なら比例して一致）
+    - R²（切片 0）   = 1 − Σ(ŷ − 傾き·y)² / Σ ŷ²（Excel の近似曲線で切片を 0 にしたときと同じ定義）
+    計算できないものは空欄（""）。
+    """
+    y = np.asarray(true_counts, dtype=float)
+    yh = np.asarray(pred_counts, dtype=float)
+    out: dict = {"RMSE": "", "RMSPE_pct": "", "MeanPE_pct": "", "SDPE_pct": "",
+                 "Slope0": "", "R2_0": "", "PE_Images": 0}
+    if y.size == 0:
+        return out
+    out["RMSE"] = round(float(np.sqrt(np.mean((y - yh) ** 2))), 2)
+    ok = y > 0
+    out["PE_Images"] = int(ok.sum())
+    if ok.any():
+        pe = (y[ok] - yh[ok]) / y[ok]
+        out["RMSPE_pct"] = round(float(np.sqrt(np.mean(pe ** 2))) * 100, 2)
+        out["MeanPE_pct"] = round(float(np.mean(pe)) * 100, 2)
+        out["SDPE_pct"] = round(float(np.std(pe)) * 100, 2)  # ddof=0（n で割る）
+    sxx = float(np.sum(y * y))
+    if sxx > 0:
+        slope = float(np.sum(y * yh)) / sxx
+        out["Slope0"] = round(slope, 4)
+        syy = float(np.sum(yh * yh))
+        if syy > 0:
+            out["R2_0"] = round(1 - float(np.sum((yh - slope * y) ** 2)) / syy, 4)
+    return out
 
 
 def model_label(model: str) -> str:
@@ -677,6 +712,7 @@ def evaluate_models(test_dir: str | Path, models: Sequence[str], s: Settings | N
         summaries.append({"Model": label, "Images": len(mrows), "TrueTotal": tt, "PredTotal": pt,
                           "Diff": d, "Diff_pct": dp,
                           "MeanAbsDiff_pct": round(float(np.mean(abs_pct)), 1) if abs_pct else "",
+                          **count_metrics([r["TrueCount"] for r in mrows], [r["PredCount"] for r in mrows]),
                           "Seconds": round(time.perf_counter() - t0, 1)})
         rows += mrows
         if status == "cancelled":
