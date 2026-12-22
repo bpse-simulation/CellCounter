@@ -12,7 +12,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QBrush, QColor, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout,
-    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..config import Settings, user_config_path
 from . import worker
+from .tables import ColumnFitter
 
 COLUMNS = [
     ("FileName", "ファイル"), ("CellCount", "細胞数"), ("FilteredCellCount", "境界除去後"),
@@ -240,7 +241,6 @@ class MainWindow(QMainWindow):
         scroll.setWidget(panel)
         scroll.setWidgetResizable(True)
         scroll.setMinimumWidth(380)
-        scroll.setMaximumWidth(460)
 
         # ---- 右：結果
         self.table = QTableWidget(0, len(COLUMNS))
@@ -249,9 +249,8 @@ class MainWindow(QMainWindow):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
-        hh = self.table.horizontalHeader()
-        hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        # 列の幅は見出しの境目をドラッグで変えられる（gui/tables.py）
+        self.table_cols = ColumnFitter(self.table)
         self.table.itemSelectionChanged.connect(self._on_select)
 
         self.preview = ImageView()
@@ -295,13 +294,18 @@ class MainWindow(QMainWindow):
         bottom.addWidget(self.btn_stop)
         bottom.addWidget(self.btn_start)
 
-        body = QHBoxLayout()
+        # 左の設定と右の結果の境目はドラッグで動かせる
+        body = QSplitter(Qt.Orientation.Horizontal)
         body.addWidget(scroll)
-        body.addWidget(right, 1)
+        body.addWidget(right)
+        body.setChildrenCollapsible(False)
+        body.setStretchFactor(1, 1)
+        left_w = max(380, min(460, scroll.sizeHint().width()))  # 初めの幅は以前と同じ（内容に合わせて 380〜460）
+        body.setSizes([left_w, max(400, self.width() - left_w)])
 
         central = QWidget()
         root = QVBoxLayout(central)
-        root.addLayout(body, 1)
+        root.addWidget(body, 1)
         root.addLayout(bottom)
         self._bottom_layout, self._root_layout = bottom, root
 
@@ -539,6 +543,7 @@ class MainWindow(QMainWindow):
 
         self.out_dir = s.resolved_output_dir()
         self.table.setRowCount(0)
+        self.table_cols.fit(force=True)
         self.progress.setValue(0)
         self.stop_event = self.ctx.Event()
         self.proc = self.ctx.Process(
@@ -649,6 +654,7 @@ class MainWindow(QMainWindow):
             if row.get("Error"):
                 item.setForeground(QBrush(QColor("#d32f2f")))
             self.table.setItem(r, c, item)
+        self.table_cols.fit()
         # 最新の結果を自動表示（ユーザーが別の行を見ていない場合）
         sel = self.table.selectionModel().selectedRows()
         if not sel or sel[0].row() == r - 1:

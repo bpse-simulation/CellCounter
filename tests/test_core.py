@@ -940,32 +940,62 @@ def test_mark_removed_by_real_cellpose_save():
         assert res["n_train"] == 2 and res["n_prefill"] == 1 and res["prefill"] == ["draft_seg.npy"]
 
 
-def test_eval_table_columns_resizable():
-    """④の評価の表は、列の幅を手で変えられ（Interactive）、手で変えるまでは内容に合わせて広がる。"""
+def test_column_fitter():
+    """表の列の幅の共通部品：手で変えられ、手で変えるまでは内容に合わせ、「内容に合わせる」で自動に戻る。"""
     QtWidgets = pytest.importorskip("PySide6.QtWidgets", reason="PySide6 がない")
+    from cellcounter.gui.tables import ColumnFitter
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    t = QtWidgets.QTableWidget(0, 3)
+    t.resize(900, 300)
+    cols = ColumnFitter(t)
+    hh = t.horizontalHeader()
+    assert all(hh.sectionResizeMode(c) == QtWidgets.QHeaderView.ResizeMode.Interactive for c in range(3))
+
+    def add(name):
+        r = t.rowCount()
+        t.insertRow(r)
+        for c, v in enumerate((name, "10", "+2")):
+            t.setItem(r, c, QtWidgets.QTableWidgetItem(v))
+        cols.fit()
+
+    add("とても長いファイル名_" * 6 + ".tif")
+    assert hh.sectionSize(0) >= t.sizeHintForColumn(0)  # 手で変えるまでは内容に合わせる
+    assert hh.length() >= t.viewport().width()  # 余った幅はファイル名の列へ
+    hh.resizeSection(0, 80)  # 手で狭める
+    assert not cols.auto
+    add("b.tif")
+    assert hh.sectionSize(0) == 80  # 行が増えても手で決めた幅のまま
+    cols.fit(force=True)  # 右クリックの「列の幅を内容に合わせる」／新しく実行したとき
+    assert cols.auto and hh.sectionSize(0) >= t.sizeHintForColumn(0)
+    t.deleteLater()
+    app.processEvents()
+
+
+def test_gui_tables_columns_resizable():
+    """画面のすべての表（解析の結果、③の学習に使う画像、④の評価）の列の幅を手で変えられる。"""
+    QtWidgets = pytest.importorskip("PySide6.QtWidgets", reason="PySide6 がない")
+    from PySide6.QtCore import Qt
+
     from cellcounter.gui.app import MainWindow
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     w = MainWindow()
     try:
-        tab = w.train_tab
-        hh = tab.table.horizontalHeader()
+        tables = w.findChildren(QtWidgets.QTableWidget)
+        assert len(tables) >= 3
         Mode = QtWidgets.QHeaderView.ResizeMode
-        assert all(hh.sectionResizeMode(c) == Mode.Interactive for c in range(tab.table.columnCount()))
+        for t in tables:
+            hh = t.horizontalHeader()
+            assert all(hh.sectionResizeMode(c) == Mode.Interactive for c in range(t.columnCount())), t
+            assert hh.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu  # 右クリックで内容に合わせる
+        tab = w.train_tab
         tab.resize(1200, 700)
         tab.eval_labels = ["m"]
-        tab._fit_columns(force=True)
-        long_name = "とても長いファイル名_" * 6 + ".tif"
-        tab._add_eval_row({"Model": "m", "FileName": long_name, "TrueCount": 10, "PredCount": 12,
+        tab.eval_cols.fit(force=True)
+        tab._add_eval_row({"Model": "m", "FileName": "x" * 80 + ".tif", "TrueCount": 10, "PredCount": 12,
                            "Diff": 2, "Diff_pct": 20.0})
-        assert hh.sectionSize(0) >= tab.table.sizeHintForColumn(0)  # 手で変えるまでは内容に合わせる
-        hh.resizeSection(0, 80)  # 手で狭める
-        assert not tab._auto_fit
-        tab._add_eval_row({"Model": "m", "FileName": "b.tif", "TrueCount": 5, "PredCount": 5,
-                           "Diff": 0, "Diff_pct": 0.0})
-        assert hh.sectionSize(0) == 80  # 行が増えても手で決めた幅のまま
-        tab._fit_columns(force=True)  # 右クリックの「列の幅を内容に合わせる」
-        assert tab._auto_fit and hh.sectionSize(0) >= tab.table.sizeHintForColumn(0)
+        assert tab.table.horizontalHeader().sectionSize(0) >= tab.table.sizeHintForColumn(0)
     finally:
         w.deleteLater()
         app.processEvents()

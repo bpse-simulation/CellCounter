@@ -14,8 +14,8 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter,
+    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -23,6 +23,7 @@ from ..config import TrainSettings
 from ..segmenter import default_cellpose_model
 from ..training import available_models, default_model_name, fmt_count, training_images
 from . import worker
+from .tables import ColumnFitter
 
 EVAL_COLUMNS = ["ファイル", "正解", "モデル", "差", "差 %", "比較モデル", "差", "差 %"]
 # 合計の下に並べる指標（列名、表の見出し、桁、説明）。値は各モデルの「モデル」「比較モデル」の列に出す
@@ -186,8 +187,7 @@ class TrainTab(QWidget):
         self.train_list.setHorizontalHeaderLabels(["filenames", "# of masks"])
         self.train_list.verticalHeader().setVisible(False)
         self.train_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.train_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.train_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.train_list_cols = ColumnFitter(self.train_list)
         self.train_list.setFixedHeight(150)
         f3.addRow(self.lb_train_list)
         f3.addRow(self.train_list)
@@ -248,19 +248,8 @@ class TrainTab(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.verticalHeader().setVisible(False)
-        # 列の幅は見出しの境目をドラッグで変えられる（境目のダブルクリックでその列を内容に合わせる）。
-        # 手で変えるまでは、行が増えるたびに内容に合わせて広げる
-        hh = self.table.horizontalHeader()
-        hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        hh.setStretchLastSection(False)
-        hh.setMinimumSectionSize(40)
-        hh.setToolTip("見出しの境目をドラッグで列の幅を変えます。境目のダブルクリックでその列を内容に合わせ、"
-                      "右クリックで全部の列を内容に合わせ直します")
-        hh.sectionResized.connect(self._on_column_resized)
-        hh.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        hh.customContextMenuRequested.connect(self._column_menu)
-        self._auto_fit = True
-        self._fitting = False
+        # 列の幅は見出しの境目をドラッグで変えられる（gui/tables.py）
+        self.eval_cols = ColumnFitter(self.table)
         self.table.doubleClicked.connect(self._open_overlay)
         self.table.setToolTip("ダブルクリックで、その画像の輪郭の重ね画像を開きます")
         self.lb_eval = QLabel("④の評価結果がここに表示されます（差 = モデル − 正解）")
@@ -297,7 +286,7 @@ class TrainTab(QWidget):
         body.addWidget(right)
         body.setChildrenCollapsible(False)
         body.setStretchFactor(1, 1)
-        body.setSizes([520, 880])
+        body.setSizes([520, 760])
         root = QVBoxLayout(self)
         root.addWidget(body, 1)
         root.addLayout(bottom)
@@ -340,6 +329,7 @@ class TrainTab(QWidget):
             it.setData(Qt.ItemDataRole.DisplayRole, n)
             it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.train_list.setItem(i, 1, it)
+        self.train_list_cols.fit()  # 手で幅を変えていなければ内容に合わせる
         total = sum(n for _, n in rows)
         n_test = len(list((Path(d) / "test").glob("*_masks.tif"))) if d and (Path(d) / "test").is_dir() else 0
         self.lb_train_list.setText(f"学習に使う画像: {len(rows)} 枚（輪郭 {total} 個）／テスト用 {n_test} 枚"
@@ -348,33 +338,6 @@ class TrainTab(QWidget):
     def _set_compare_columns(self, show: bool):
         for c in range(5, 8):
             self.table.setColumnHidden(c, not show)
-
-    # ------------------------------------------------------------------ 表の列の幅
-    def _on_column_resized(self, *_):
-        if not self._fitting:  # 手で幅を変えたら、以後は自動で広げない
-            self._auto_fit = False
-
-    def _fit_columns(self, force: bool = False):
-        """列の幅を内容に合わせ、余った幅はファイル名の列に回す。手で変えた後は force のときだけ。"""
-        if not (self._auto_fit or force):
-            return
-        self._fitting = True
-        try:
-            self.table.resizeColumnsToContents()
-            hh = self.table.horizontalHeader()
-            extra = self.table.viewport().width() - hh.length()
-            if extra > 0:
-                hh.resizeSection(0, hh.sectionSize(0) + extra)
-        finally:
-            self._fitting = False
-        if force:
-            self._auto_fit = True
-
-    def _column_menu(self, pos):
-        menu = QMenu(self)
-        act = menu.addAction("列の幅を内容に合わせる")
-        if menu.exec(self.table.horizontalHeader().mapToGlobal(pos)) == act:
-            self._fit_columns(force=True)
 
     # ------------------------------------------------------------------ 実行
     def _settings_dict(self) -> dict:
@@ -524,7 +487,7 @@ class TrainTab(QWidget):
         self.table.setHorizontalHeaderItem(2, QTableWidgetItem(self.eval_labels[0]))
         if len(models) > 1:
             self.table.setHorizontalHeaderItem(5, QTableWidgetItem(self.eval_labels[1]))
-        self._fit_columns(force=True)
+        self.eval_cols.fit(force=True)
         self.lb_eval.setTextFormat(Qt.TextFormat.PlainText)
         self.lb_eval.setText("評価中…（差 = モデル − 正解）")
         self.log(f"④ 評価を開始: {', '.join(self.eval_labels)}")
@@ -660,7 +623,7 @@ class TrainTab(QWidget):
         self._set(i, base, r["PredCount"])
         self._set(i, base + 1, fmt_count(r["Diff"], True))
         self._set(i, base + 2, f"{r['Diff_pct']:+.1f}" if r["Diff_pct"] != "" else "-")
-        self._fit_columns()
+        self.eval_cols.fit()
 
     def _show_eval_summary(self, r: dict):
         sums = r["summaries"]
@@ -687,7 +650,7 @@ class TrainTab(QWidget):
                 item = self.table.item(i, 2 if k == 0 else 5)
                 item.setToolTip(tip)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._fit_columns()
+        self.eval_cols.fit()
         parts = [f"{s['Model']}: 正解 {fmt_count(s['TrueTotal'])} 個に対して {s['PredTotal']} 個"
                  f"（差 {fmt_count(s['Diff'], True)} 個" + (f", {s['Diff_pct']:+.1f}%" if s["Diff_pct"] != "" else "")
                  + (f", 画像ごとの差の平均 {s['MeanAbsDiff_pct']}%" if s["MeanAbsDiff_pct"] != "" else "")
