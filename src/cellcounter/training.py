@@ -402,7 +402,8 @@ def train_warnings(ts: TrainSettings, gpu_available: bool) -> list[str]:
         w.append(f"学習用の画像が {n_train} 枚です（目安 {MIN_TRAIN_IMAGES} 枚以上）。少ないと良いモデルになりにくいです")
     if n_test == 0:
         w.append("テスト用の画像が 0 枚です。学習に使っていない画像で改善を確かめられません"
-                 "（学習用に整理するときにテストの割合を 0 より大きくしてください）")
+                 "（学習用に整理するときにテストの割合を 0 より大きくしてください。"
+                 "評価用の画像を別に用意している場合は、このまま進めて④でそのフォルダを選びます）")
     return w
 
 
