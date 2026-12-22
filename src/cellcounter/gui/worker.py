@@ -67,10 +67,12 @@ def train_task_entry(task, payload, queue, stop_event):
             res = training.evaluate_models(payload["test_dir"], payload["models"], s, factory,
                                            log=log, on_row=lambda r: emit("eval_row", row=r),
                                            should_stop=stop_event.is_set,
-                                           train_dirs=payload.get("train_dirs", ()))
+                                           train_dirs=payload.get("train_dirs", ()),
+                                           truth_csv=payload.get("truth_csv") or None)
             result = {"summaries": res["summaries"], "out_dir": str(res["out_dir"]),
                       "skipped": res["skipped"], "status": res["status"],
-                      "overlap": res["overlap"], "overlap_checked": res["overlap_checked"]}
+                      "overlap": res["overlap"], "overlap_checked": res["overlap_checked"],
+                      "truth_source": res["truth_source"], "csv_extra": res["csv_extra"]}
         else:
             raise ValueError(f"unknown task: {task}")
         emit("task_done", task=task, result=result)

@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from ..config import TrainSettings
 from ..segmenter import default_cellpose_model
-from ..training import available_models, default_model_name, training_images
+from ..training import available_models, default_model_name, fmt_count, training_images
 from . import worker
 
 EVAL_COLUMNS = ["ファイル", "正解", "モデル", "差", "差 %", "比較モデル", "差", "差 %"]
@@ -56,6 +56,7 @@ class TrainTab(QWidget):
         self.task = ""
         self.out_dir: Path | None = None
         self.eval_labels: list[str] = []
+        self.eval_csv_mode = False  # 正解を個数ファイルから取った（正解の重ね画像がない）
         self._build_ui()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
@@ -66,7 +67,7 @@ class TrainTab(QWidget):
         return self.proc is not None
 
     # ------------------------------------------------------------------ UI
-    def _path_row(self, folder=True, placeholder="", title="フォルダを選択"):
+    def _path_row(self, folder=True, placeholder="", title="フォルダを選択", filt="すべてのファイル (*)"):
         ed = QLineEdit()
         ed.setPlaceholderText(placeholder)
         w = QWidget()
@@ -79,7 +80,7 @@ class TrainTab(QWidget):
             if folder:
                 p = QFileDialog.getExistingDirectory(self, title, ed.text())
             else:
-                p, _ = QFileDialog.getOpenFileName(self, title, ed.text(), "すべてのファイル (*)")
+                p, _ = QFileDialog.getOpenFileName(self, title, ed.text(), filt)
             if p:
                 ed.setText(p)
 
@@ -205,9 +206,18 @@ class TrainTab(QWidget):
                         "②のテスト用フォルダ（学習用フォルダ\\test）か、別に用意した評価用のフォルダ"
                         "（画像と同じフォルダに <名前>_seg.npy または <名前>_masks.tif）を選びます。"
                         "③の学習用フォルダの画像と同じ画像が混ざっていれば、警告が出ます。"
-                        "表の合計の下に RMSE・RMSPE・平均 PE・PE の SD・傾き・R² が出ます（合否の判定はしません）。"))
+                        "表の合計の下に RMSE・RMSPE・平均 PE・PE の SD・傾き・R² が出ます（合否の判定はしません）。"
+                        "輪郭がなく、画像ごとの細胞の個数だけがあるときは「正解の個数」に CSV を指定します。"))
         self.ed_ev_dir, row = self._path_row(title="正解付き画像のフォルダを選択")
         f4.addRow("正解付きフォルダ", row)
+        self.ed_ev_csv, row = self._path_row(folder=False, title="正解の個数のファイル（CSV）を選択",
+                                             filt="CSV (*.csv *.txt *.tsv);;すべてのファイル (*)")
+        self.ed_ev_csv.setPlaceholderText("空欄 = 輪郭のファイル（_seg.npy / _masks.tif）から数える")
+        self.ed_ev_csv.setToolTip("画像ごとの細胞の個数を書いた CSV（1 行目は見出し。1 列目 = 画像のファイル名、"
+                                  "2 列目 = 個数。見出しが file / 画像 / ファイル名、count / 個数 / 細胞数 などなら列の順は自由）。"
+                                  "指定すると、輪郭のファイルがあっても、この個数を正解にします。Excel では"
+                                  "「CSV UTF-8」か「CSV（コンマ区切り）」で保存します")
+        f4.addRow("正解の個数（任意）", row)
         self.ed_ev_model, row = self._path_row(folder=False, title="モデルを選択")
         self.ed_ev_model.setPlaceholderText("空欄 = Cellpose の既定のモデル／モデルの名前かパス")
         f4.addRow("モデル", row)
@@ -450,6 +460,10 @@ class TrainTab(QWidget):
         d = self._need_dir(self.ed_ev_dir, "正解付きフォルダ")
         if d is None:
             return
+        truth_csv = self.ed_ev_csv.text().strip()
+        if truth_csv and not Path(truth_csv).is_file():
+            QMessageBox.warning(self, "CellCounter", f"正解の個数のファイルがありません:\n{truth_csv}")
+            return
         from ..segmenter import resolve_model
         from ..training import EVAL_DIR, model_label
 
@@ -474,7 +488,7 @@ class TrainTab(QWidget):
         # ③の学習用フォルダの画像（学習に使った画像）が評価用に混ざっていないかも調べる
         train_dirs = [t for t in [self.ed_tr_dir.text().strip()] if t]
         self._run("evaluate", {"settings": self._settings_dict(), "test_dir": str(d), "models": models,
-                               "train_dirs": train_dirs},
+                               "train_dirs": train_dirs, "truth_csv": truth_csv},
                   "評価中…", d / EVAL_DIR)
 
     def _stop(self):
@@ -598,10 +612,10 @@ class TrainTab(QWidget):
     def _add_eval_row(self, r: dict):
         k = self.eval_labels.index(r["Model"]) if r["Model"] in self.eval_labels else 0
         i = self._row_for(r["FileName"])
-        self._set(i, 1, r["TrueCount"])
+        self._set(i, 1, r["TrueCount"] if isinstance(r["TrueCount"], int) else round(r["TrueCount"], 2))
         base = 2 if k == 0 else 5
         self._set(i, base, r["PredCount"])
-        self._set(i, base + 1, f"{r['Diff']:+d}")
+        self._set(i, base + 1, fmt_count(r["Diff"], True))
         self._set(i, base + 2, f"{r['Diff_pct']:+.1f}" if r["Diff_pct"] != "" else "-")
 
     def _show_eval_summary(self, r: dict):
@@ -611,11 +625,12 @@ class TrainTab(QWidget):
         i = self.table.rowCount()
         self.table.insertRow(i)
         self._set(i, 0, "合計", bold=True)
-        self._set(i, 1, sums[0]["TrueTotal"], bold=True)
+        self._set(i, 1, sums[0]["TrueTotal"] if isinstance(sums[0]["TrueTotal"], int)
+                  else round(sums[0]["TrueTotal"], 2), bold=True)
         for k, s in enumerate(sums[:2]):
             base = 2 if k == 0 else 5
             self._set(i, base, s["PredTotal"], bold=True)
-            self._set(i, base + 1, f"{s['Diff']:+d}", bold=True)
+            self._set(i, base + 1, fmt_count(s["Diff"], True), bold=True)
             self._set(i, base + 2, f"{s['Diff_pct']:+.1f}" if s["Diff_pct"] != "" else "-", bold=True)
         for key, title, digits, tip in EVAL_METRICS:
             i = self.table.rowCount()
@@ -628,13 +643,19 @@ class TrainTab(QWidget):
                 item = self.table.item(i, 2 if k == 0 else 5)
                 item.setToolTip(tip)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        parts =[f"{s['Model']}: 正解 {s['TrueTotal']} 個に対して {s['PredTotal']} 個"
-                 f"（差 {s['Diff']:+d} 個" + (f", {s['Diff_pct']:+.1f}%" if s["Diff_pct"] != "" else "")
+        parts = [f"{s['Model']}: 正解 {fmt_count(s['TrueTotal'])} 個に対して {s['PredTotal']} 個"
+                 f"（差 {fmt_count(s['Diff'], True)} 個" + (f", {s['Diff_pct']:+.1f}%" if s["Diff_pct"] != "" else "")
                  + (f", 画像ごとの差の平均 {s['MeanAbsDiff_pct']}%" if s["MeanAbsDiff_pct"] != "" else "")
                  + f"）{s['Seconds']} 秒" for s in sums]
         text = "　".join(parts)
+        csv_mode = self.eval_csv_mode = r.get("truth_source") == "csv"
+        if csv_mode:
+            text += "\n正解 = 個数ファイルの個数（正解の重ね画像はありません）"
         if r["skipped"]:
-            text += f"\n正解がない（または下書きのまま）ため対象外: {len(r['skipped'])} 枚"
+            text += (f"\n個数ファイルに行がないため対象外: {len(r['skipped'])} 枚" if csv_mode
+                     else f"\n正解がない（または下書きのまま）ため対象外: {len(r['skipped'])} 枚")
+        if r.get("csv_extra"):
+            text += f"\n個数ファイルにあるのに画像がない行: {len(r['csv_extra'])} 行（ログに名前）"
         n0 = sums[0]["Images"] - sums[0].get("PE_Images", sums[0]["Images"])
         if n0:
             text += f"\n正解が 0 個の画像 {n0} 枚は、RMSPE・平均 PE・PE の SD から除きました"
@@ -663,7 +684,7 @@ class TrainTab(QWidget):
 
         col = index.column()
         label = self.eval_labels[1] if col >= 5 and len(self.eval_labels) > 1 else (
-            self.eval_labels[0] if self.eval_labels and col >= 2 else None)
+            self.eval_labels[0] if self.eval_labels and (col >= 2 or self.eval_csv_mode) else None)
         stem = Path(name).stem
         p = self.out_dir / (f"{stem}__{_safe(label)}.png" if label else f"{stem}__truth.png")
         if p.exists():

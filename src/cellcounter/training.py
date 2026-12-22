@@ -534,6 +534,136 @@ def eval_pairs(test_dir: Path) -> tuple[list[tuple[Path, Path]], list[str]]:
     return pairs, skipped
 
 
+# 正解の個数ファイル（CSV）：画像に輪郭がなく、画像ごとの細胞の個数だけがある場合
+TRUTH_NAME_COLS = ("filename", "file_name", "file", "image", "image_name", "imagename", "name",
+                   "画像", "画像名", "ファイル", "ファイル名")
+TRUTH_COUNT_COLS = ("count", "truecount", "true_count", "n", "cells", "cell_count", "cellcount",
+                    "個数", "細胞数", "正解", "正解の個数", "カウント")
+
+
+class TruthCsvError(ValueError):
+    """正解の個数ファイルの中身の誤り（行番号や名前を添えて知らせる）。"""
+
+
+def _norm_header(s: str) -> str:
+    return str(s).strip().lstrip("\ufeff").lower().replace(" ", "")
+
+
+def _num(text: str) -> float | None:
+    try:
+        v = float(str(text).strip().replace(",", ""))
+    except ValueError:
+        return None
+    return v if np.isfinite(v) else None
+
+
+def read_truth_counts(path: str | Path, log: Log = print) -> list[tuple[str, int | float, int]]:
+    """正解の個数ファイル（CSV）を読む。戻り値: [(画像の名前, 個数, 行番号), ...]
+
+    - 1 行目は見出し。画像の名前の列と個数の列を、見出しの名前（file / filename / image / 画像 / ファイル名、
+      count / n / 個数 / 細胞数 / 正解 など）で探す。見つからなければ 1 列目 = 名前、2 列目 = 個数
+    - 1 行目の 2 列目が数字なら、見出しはないものとして 1 行目から読む
+    - 文字コードは UTF-8（BOM あり・なし）、だめなら Shift_JIS（Excel の日本語の CSV）。区切りはカンマかタブ
+    - 個数が数字でない・負の値なら、行番号を付けて TruthCsvError。整数でない個数は使うが、知らせる
+    """
+    path = Path(path)
+    raw = path.read_bytes()
+    for enc in ("utf-8-sig", "cp932"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        raise TruthCsvError(f"文字コードが読めません（UTF-8 か Shift_JIS で保存してください）: {path}")
+    lines = text.splitlines()
+    sample = "\n".join(lines[:5])
+    delim = "\t" if sample.count("\t") > sample.count(",") else ","
+    rows = [(i, r) for i, r in enumerate(csv.reader(lines, delimiter=delim), start=1)
+            if any(c.strip() for c in r)]
+    if not rows:
+        raise TruthCsvError(f"正解の個数ファイルが空です: {path}")
+    first = rows[0][1]
+    name_col, count_col, start = 0, 1, 1
+    if len(first) >= 2 and _num(first[1]) is not None:
+        start = 0  # 見出しなし
+    else:
+        heads = [_norm_header(c) for c in first]
+        name_col = next((i for i, h in enumerate(heads) if h in TRUTH_NAME_COLS), 0)
+        count_col = next((i for i, h in enumerate(heads) if h in TRUTH_COUNT_COLS and i != name_col),
+                         1 if name_col != 1 else 0)
+    out, not_int = [], []
+    for line_no, r in rows[start:]:
+        name = r[name_col].strip() if len(r) > name_col else ""
+        val = r[count_col].strip() if len(r) > count_col else ""
+        if not name:
+            raise TruthCsvError(f"{line_no} 行目: 画像の名前が空です")
+        v = _num(val)
+        if v is None:
+            raise TruthCsvError(f"{line_no} 行目（{name}）: 個数「{val}」が数字ではありません")
+        if v < 0:
+            raise TruthCsvError(f"{line_no} 行目（{name}）: 個数が負の値です（{val}）")
+        if v.is_integer():
+            v = int(v)
+        else:
+            not_int.append(name)
+        out.append((name, v, line_no))
+    if not out:
+        raise TruthCsvError(f"正解の個数ファイルに、画像の行がありません: {path}")
+    if not_int:
+        log(f"注意: 個数が整数でない行が {len(not_int)} 行あります（そのまま使います）: "
+            + ", ".join(not_int[:5]) + (" ほか" if len(not_int) > 5 else ""))
+    return out
+
+
+def match_truth_counts(images: Sequence[Path], entries: Sequence[tuple[str, int | float, int]]
+                       ) -> tuple[list[tuple[Path, int | float]], list[str], list[str]]:
+    """画像と個数ファイルの行を、ファイル名で結びつける（大文字小文字は区別しない。拡張子はあってもなくてもよい。
+    フォルダ名が付いていれば外す）。戻り値: ([(画像, 個数)], 行のない画像の名前, 画像のない行の名前)。
+    同じ画像に当たる行が 2 つ以上あれば TruthCsvError。"""
+    keys = []  # (stem, ext or None, 元の名前, 個数, 行番号)
+    for name, v, line_no in entries:
+        base = name.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+        p = Path(base)
+        if p.suffix in IMAGE_EXTS:
+            keys.append((p.stem, p.suffix, name, v, line_no))
+        else:
+            keys.append((base, None, name, v, line_no))
+    seen: dict[tuple, str] = {}
+    dups = []
+    for stem, ext, name, _, line_no in keys:
+        k = (stem, ext)
+        if k in seen:
+            dups.append(f"{seen[k]} と {line_no} 行目の {name}")
+        else:
+            seen[k] = f"{line_no} 行目の {name}"
+    if dups:
+        raise TruthCsvError("同じ画像の行が 2 つ以上あります: " + "、".join(dups))
+    pairs, missing, used = [], [], set()
+    for img in images:
+        hits = [k for k in keys if k[0] == img.stem.lower() and k[1] in (None, img.suffix.lower())]
+        if len(hits) > 1:
+            raise TruthCsvError(f"{img.name} に当たる行が 2 つ以上あります: "
+                                + "、".join(f"{h[4]} 行目の {h[2]}" for h in hits))
+        if not hits:
+            missing.append(img.name)
+            continue
+        h = hits[0]
+        if id(h) in used:  # 拡張子のない行が、拡張子だけ違う 2 枚の画像に当たる
+            raise TruthCsvError(f"{h[4]} 行目の {h[2]} に当たる画像が 2 枚以上あります（拡張子まで書いてください）")
+        used.add(id(h))
+        pairs.append((img, h[3]))
+    extra = [k[2] for k in keys if id(k) not in used]
+    return pairs, missing, extra
+
+
+def fmt_count(v: int | float, sign: bool = False) -> str:
+    """個数の表示（整数はそのまま、整数でない個数は小数 1 桁）。"""
+    if isinstance(v, (int, np.integer)):
+        return f"{v:+d}" if sign else f"{v:d}"
+    return f"{v:+.1f}" if sign else f"{v:.1f}"
+
+
 def pixel_hash(path: Path) -> str:
     """画像の画素の中身から作る指紋（ファイル名・形式・圧縮が違っても、画素が同じなら同じ値）。"""
     a = np.ascontiguousarray(read_image(path))
@@ -584,7 +714,9 @@ def find_training_overlap(images: Sequence[Path], train_dirs: Sequence[Path]) ->
 def count_diff(true_n: int, pred_n: int) -> tuple[int, float | str]:
     """(差, 差%)。差 = モデル − 正解。正解が 0 個なら % は空欄。"""
     d = pred_n - true_n
-    return d, (round(d / true_n * 100, 1) if true_n else "")
+    if not isinstance(d, (int, np.integer)):  # 個数ファイルの個数が整数でないとき
+        d = round(float(d), 2)
+    return d,(round(d / true_n * 100, 1) if true_n else "")
 
 
 def count_metrics(true_counts: Sequence[int], pred_counts: Sequence[int]) -> dict:
@@ -633,29 +765,49 @@ def evaluate_models(test_dir: str | Path, models: Sequence[str], s: Settings | N
                     segmenter_factory: Callable | None = None, out_dir: str | Path | None = None,
                     log: Log = print, on_row: Callable[[dict], None] | None = None,
                     should_stop: Callable[[], bool] = lambda: False, save_overlay: bool = True,
-                    train_dirs: Sequence[str | Path] = ()) -> dict:
+                    train_dirs: Sequence[str | Path] = (), truth_csv: str | Path | None = None) -> dict:
     """正解付き画像をモデルで数え、正解の個数と比べる（合否の判定はしない）。
 
     - 正解は <名前>_masks.tif か、Cellpose で保存した <名前>_seg.npy（下書きの目印がないもの）
+    - truth_csv（正解の個数ファイル）を渡すと、正解の個数はそのファイルから取る（輪郭のファイルより優先。
+      輪郭がなく、画像ごとの個数だけがある場合）。ファイルに行のない画像は対象外
     - 境界細胞除去は行わない（正解も画像全体の細胞を描いているため）
     - 結果は <test_dir>/evaluation/ に evaluation.csv（画像ごと）と evaluation_summary.csv（合計）、
       モデルごとの輪郭の重ね画像 <名前>__<モデル>.png、正解の重ね画像 <名前>__truth.png
     - 学習に使った画像（train_dirs と、test_dir が「学習用フォルダ\\test」なら隣の train/）と画素が同じ画像が
       評価用にあれば、知らせる（止めはしない。学習に使った画像では、実際より良い数字が出るため）
     戻り値: {"summaries": [...], "out_dir": Path, "skipped": [...], "status": "completed" | "cancelled",
-            "overlap": [(評価用の名前, 学習用の名前), ...], "overlap_checked": 調べたかどうか}
+            "overlap": [(評価用の名前, 学習用の名前), ...], "overlap_checked": 調べたかどうか,
+            "truth_source": "masks" | "csv", "csv_extra": [画像のない行の名前]}
     """
     from .analysis import make_overlay
     from .imagefile import write_png
 
     test_dir = Path(test_dir)
-    pairs, skipped = eval_pairs(test_dir)
-    if not pairs:
-        raise FileNotFoundError(
-            f"正解のある画像がありません: {test_dir}\n"
-            "（画像と同じフォルダに、Cellpose で保存した <名前>_seg.npy か <名前>_masks.tif が必要です）")
-    if skipped:
-        log(f"正解がない（または下書きのまま）ため対象外: {len(skipped)} 枚")
+    extra: list[str] = []
+    if truth_csv:
+        entries = read_truth_counts(truth_csv, log)
+        pairs, skipped, extra = match_truth_counts(list_images(test_dir), entries)
+        log(f"正解の個数: {truth_csv} の {len(entries)} 行を使います（輪郭のファイルがあっても、こちらを使います）")
+        if extra:
+            log(f"注意: 個数ファイルにあるのに、フォルダに画像がない行 {len(extra)} 行: "
+                + ", ".join(extra[:10]) + (" ほか" if len(extra) > 10 else ""))
+        if not pairs:
+            raise FileNotFoundError(
+                f"個数ファイルの名前と一致する画像がありません: {test_dir}\n"
+                "（個数ファイルの 1 列目に、画像のファイル名を書いてください）")
+        if skipped:
+            log(f"個数ファイルに行がないため対象外: {len(skipped)} 枚: "
+                + ", ".join(skipped[:10]) + (" ほか" if len(skipped) > 10 else ""))
+    else:
+        pairs, skipped = eval_pairs(test_dir)
+        if not pairs:
+            raise FileNotFoundError(
+                f"正解のある画像がありません: {test_dir}\n"
+                "（画像と同じフォルダに、Cellpose で保存した <名前>_seg.npy か <名前>_masks.tif が必要です。"
+                "画像ごとの個数だけがあるときは、正解の個数ファイル（CSV）を指定してください）")
+        if skipped:
+            log(f"正解がない（または下書きのまま）ため対象外: {len(skipped)} 枚")
     tdirs = training_image_dirs(test_dir, train_dirs)
     overlap = find_training_overlap([img for img, _ in pairs], tdirs) if tdirs else []
     if not tdirs:
@@ -675,7 +827,7 @@ def evaluate_models(test_dir: str | Path, models: Sequence[str], s: Settings | N
     log(f"評価: 正解のある画像 {len(pairs)} 枚 × モデル {len(models)} 個")
 
     rows, summaries, status = [], [], "completed"
-    truths: dict[Path, np.ndarray] = {}
+    truths: dict[Path, int | float] = {}  # 画像ごとの正解の個数
     for model in models:
         if should_stop():
             status = "cancelled"
@@ -685,27 +837,33 @@ def evaluate_models(test_dir: str | Path, models: Sequence[str], s: Settings | N
         seg = segmenter_factory(replace(s, model_path=model))
         log(f"モデル: {label}")
         mrows = []
-        for img, tpath in pairs:
+        for img, truth in pairs:
             if should_stop():
                 status = "cancelled"
                 break
             image = read_image(img)
             if img not in truths:
-                truths[img] = load_truth(tpath)
-                if save_overlay:
-                    write_png(out / f"{img.stem}__truth.png", make_overlay(image, relabel_sequential(truths[img])))
+                if isinstance(truth, Path):  # 輪郭のファイル
+                    mask = load_truth(truth)
+                    truths[img] = count_cells(mask)
+                    if save_overlay:
+                        write_png(out / f"{img.stem}__truth.png", make_overlay(image, relabel_sequential(mask)))
+                else:  # 個数ファイルの個数（正解の重ね画像はない）
+                    truths[img] = truth
             pred, _ = seg.segment(image)
             pred = relabel_sequential(np.asarray(pred))
             if save_overlay:
                 write_png(out / f"{img.stem}__{_safe(label)}.png", make_overlay(image, pred))
-            nt, np_ = count_cells(truths[img]), count_cells(pred)
+            nt, np_ = truths[img], count_cells(pred)
             d, dp = count_diff(nt, np_)
             r = {"Model": label, "FileName": img.name, "TrueCount": nt, "PredCount": np_, "Diff": d, "Diff_pct": dp}
             mrows.append(r)
-            log(f"  {img.name}: 正解 {nt} / モデル {np_}（差 {d:+d}" + (f", {dp:+.1f}%" if dp != "" else "") + "）")
+            log(f"  {img.name}: 正解 {fmt_count(nt)} / モデル {np_}（差 {fmt_count(d, True)}" + (f", {dp:+.1f}%" if dp != "" else "") + "）")
             if on_row:
                 on_row(r)
         tt = sum(r["TrueCount"] for r in mrows)
+        if isinstance(tt, float):
+            tt = round(tt, 2)
         pt = sum(r["PredCount"] for r in mrows)
         d, dp = count_diff(tt, pt)
         abs_pct = [abs(r["Diff_pct"]) for r in mrows if r["Diff_pct"] != ""]
@@ -721,7 +879,8 @@ def evaluate_models(test_dir: str | Path, models: Sequence[str], s: Settings | N
     _write_csv(out / "evaluation.csv", EVAL_HEADER, rows)
     _write_csv(out / "evaluation_summary.csv", EVAL_SUMMARY_HEADER, summaries)
     return {"summaries": summaries, "out_dir": out, "skipped": skipped, "status": status,
-            "overlap": overlap, "overlap_checked": bool(tdirs)}
+            "overlap": overlap, "overlap_checked": bool(tdirs),
+            "truth_source": "csv" if truth_csv else "masks", "csv_extra": extra}
 
 
 def _write_csv(path: Path, header: list[str], rows: list[dict]) -> None:

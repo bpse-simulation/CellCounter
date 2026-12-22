@@ -490,6 +490,80 @@ def _eval_folder(d: Path) -> Path:
     return test
 
 
+def test_read_truth_counts_formats():
+    from cellcounter.training import TruthCsvError, read_truth_counts
+
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+
+        def read(text, enc="utf-8", name="t.csv"):
+            p = d / name
+            p.write_bytes(text.encode(enc))
+            logs = []
+            return read_truth_counts(p, logs.append), logs
+
+        rows, _ = read("FileName,Count\na.tif,12\nb.tif,3\n")
+        assert [(n, v) for n, v, _ in rows] == [("a.tif", 12), ("b.tif", 3)] and isinstance(rows[0][1], int)
+        rows, _ = read("個数,ファイル名\n12,a.tif\n", enc="cp932")        # Excel の日本語の CSV、列の順が逆
+        assert [(n, v) for n, v, _ in rows] == [("a.tif", 12)]
+        rows, _ = read("\ufeff画像\t細胞数\na\t7\n")                          # BOM 付き、タブ区切り
+        assert [(n, v) for n, v, _ in rows] == [("a", 7)]
+        rows, _ = read("a.tif,5\nb.tif,6\n")                                 # 見出しなし
+        assert [n for n, _, _ in rows] == ["a.tif", "b.tif"]
+        rows, _ = read("sample,manual,memo\na.tif,4,x\n")                     # 見出しが分からない → 1・2 列目
+        assert rows[0][:2] == ("a.tif", 4)
+        rows, logs = read("file,count\na.tif,12.5\nb.tif,3.0\n")             # 整数でない個数は使うが知らせる
+        assert rows[0][1] == 12.5 and rows[1][1] == 3 and any("整数でない" in m for m in logs)
+        for bad, word in (("file,count\na.tif,12\nb.tif,abc\n", "3 行目"),
+                          ("file,count\na.tif,-1\n", "負"),
+                          ("file,count\n,4\n", "名前が空"),
+                          ("file,count\n", "画像の行がありません")):
+            with pytest.raises(TruthCsvError, match=word):
+                read(bad)
+
+
+def test_match_truth_counts():
+    from cellcounter.training import TruthCsvError, match_truth_counts
+
+    imgs = [Path("x/A.tif"), Path("x/b.png"), Path("x/c.tif")]
+    pairs, missing, extra = match_truth_counts(imgs, [("a.TIF", 5, 2), (r"D:\other\b", 6, 3), ("zzz.tif", 1, 4)])
+    assert [(p.name, v) for p, v in pairs] == [("A.tif", 5), ("b.png", 6)]   # 大文字小文字・拡張子なし・フォルダ名
+    assert missing == ["c.tif"] and extra == ["zzz.tif"]
+    with pytest.raises(TruthCsvError, match="2 つ以上"):                    # 同じ画像の行が 2 つ
+        match_truth_counts(imgs, [("a.tif", 1, 2), ("A.TIF", 2, 3)])
+    with pytest.raises(TruthCsvError, match="2 つ以上"):                    # 拡張子あり・なしで同じ画像
+        match_truth_counts(imgs, [("a.tif", 1, 2), ("a", 2, 3)])
+    with pytest.raises(TruthCsvError, match="2 枚以上"):                    # 拡張子なしの行が 2 枚に当たる
+        match_truth_counts([Path("s.tif"), Path("s.png")], [("s", 1, 2)])
+
+
+def test_evaluate_with_truth_csv():
+    from cellcounter.training import EVAL_DIR, evaluate_models
+
+    with tempfile.TemporaryDirectory() as d:
+        test = _eval_folder(Path(d))
+        base = evaluate_models(test, ["good"], log=lambda m: None, segmenter_factory=lambda st: StubSegmenter(),
+                               out_dir=Path(d) / "masks_eval")
+        # 輪郭から数えた個数と同じ個数を CSV に書けば、結果は同じ
+        (test / "truth.csv").write_text("FileName,Count\na.tif,2\nb.tif,1\n", encoding="utf-8")
+        logs = []
+        res = evaluate_models(test, ["good"], log=logs.append, segmenter_factory=lambda st: StubSegmenter(),
+                              truth_csv=test / "truth.csv")
+        keys = ["Images", "TrueTotal", "PredTotal", "Diff", "RMSE", "RMSPE_pct", "Slope0", "R2_0"]
+        assert {k: res["summaries"][0][k] for k in keys} == {k: base["summaries"][0][k] for k in keys}
+        assert res["truth_source"] == "csv" and sorted(res["skipped"]) == ["c.tif", "e.tif"]
+        assert not list((test / EVAL_DIR).glob("*__truth.png"))            # 個数だけなので正解の重ね画像はない
+        assert any("輪郭のファイルがあっても" in m for m in logs)
+        # CSV の個数が優先。輪郭のない画像（e）や下書き（c）も CSV に行があれば評価する。画像のない行は知らせる
+        (test / "truth.csv").write_text("file,count\na,4\ne.tif,1\nc.tif,1\nnone.tif,9\n", encoding="utf-8")
+        logs = []
+        res = evaluate_models(test, ["good"], log=logs.append, segmenter_factory=lambda st: StubSegmenter(),
+                              truth_csv=test / "truth.csv")
+        s = res["summaries"][0]
+        assert s["Images"] == 3 and s["TrueTotal"] == 6 and res["skipped"] == ["b.tif"]
+        assert res["csv_extra"] == ["none.tif"] and any("none.tif" in m for m in logs)
+
+
 def test_count_metrics_by_hand():
     from cellcounter.training import count_metrics
 
