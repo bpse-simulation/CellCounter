@@ -63,6 +63,14 @@ def seg_path(out_dir: Path, src: Path) -> Path:
     return out_dir / f"{src.stem}_seg.npy"
 
 
+def _is_draft(path: Path) -> bool:
+    """CellCounter が書いた下書き（目印付き）の _seg.npy か。読めなければ、念のため確認済みとみなす。"""
+    try:
+        return bool(np.load(str(path), allow_pickle=True).item().get(PREFILL_KEY, False))
+    except Exception:
+        return False
+
+
 def _save_seg(out_dir: Path, src: Path, image, masks, flows, log) -> Path:
     """Cellpose GUI で開ける _seg.npy を保存。
 
@@ -76,6 +84,11 @@ def _save_seg(out_dir: Path, src: Path, image, masks, flows, log) -> Path:
     混ざらないようにする。
     """
     target = seg_path(out_dir, src)
+    if target.exists() and not _is_draft(target):
+        # 人が確認した輪郭（目印のない _seg.npy）は上書きしない。出力先を画像のフォルダにした場合などに、
+        # 評価や学習の正解を消さないため
+        log(f"  {target.name} は確認済みの輪郭なので上書きしません（_seg.npy の保存を省略）")
+        return target
     try:
         from cellpose import io as cpio
 

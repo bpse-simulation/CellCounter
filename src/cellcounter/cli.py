@@ -66,8 +66,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="できたモデルを ~/.cellpose/models にコピーしない")
     t.add_argument("--dry-run", action="store_true", help="学習のコマンドを表示するだけ")
 
-    v = sub.add_parser("evaluate", help="正解付きの画像をモデルで数え、正解の個数と比べる")
-    v.add_argument("test_dir", help="画像と正解（Cellpose で保存した <名前>_seg.npy か <名前>_masks.tif）があるフォルダ")
+    v = sub.add_parser("evaluate", help="画像をモデルで数え、正解の個数（輪郭のファイルか、個数の CSV）と比べる")
+    v.add_argument("test_dir", help="評価する画像のフォルダ。正解は同じフォルダの <名前>_seg.npy / <名前>_masks.tif か、--truth-csv")
     v.add_argument("--model", default="", help="評価するモデル（省略すると Cellpose の既定。4.2 以降は cpsam_v2）")
     v.add_argument("--compare", help="比較用のモデル（任意。例: cpsam_v2）")
     v.add_argument("--config", help="推論の設定 JSON（解析結果の settings.json も可）")
@@ -77,6 +77,8 @@ def _build_parser() -> argparse.ArgumentParser:
     v.add_argument("--train-dir", action="append", default=[],
                    help="学習に使った画像のフォルダ（学習用フォルダか、その train）。評価用に混ざっていないか調べる。"
                         "test_dir が「学習用フォルダ\\test」なら省略可。複数指定可")
+    v.add_argument("--truth-csv", help="正解の個数のファイル（CSV。1 列目 = 画像のファイル名、2 列目 = 個数）。"
+                                       "輪郭がなく、画像ごとの個数だけがあるとき。指定すると輪郭のファイルより優先")
     return p
 
 
@@ -148,25 +150,30 @@ def _cmd_train(a) -> int:
 
 
 def _cmd_evaluate(a) -> int:
-    from .training import evaluate_models
+    from .training import TruthCsvError, evaluate_models, fmt_count
 
     s = Settings.load(Path(a.config)) if a.config else Settings()
     if a.cpu:
         s.use_gpu = False
     models = [a.model] + ([a.compare] if a.compare is not None else [])
-    res = evaluate_models(a.test_dir, models, s, out_dir=a.out, save_overlay=not a.no_overlay,
-                          log=lambda m: print(m, flush=True), train_dirs=a.train_dir)
+    try:
+        res = evaluate_models(a.test_dir, models, s, out_dir=a.out, save_overlay=not a.no_overlay,
+                              log=lambda m: print(m, flush=True), train_dirs=a.train_dir,
+                              truth_csv=a.truth_csv)
+    except TruthCsvError as e:
+        print(f"正解の個数のファイルの誤り: {e}", file=sys.stderr)
+        return 2
     print("\n合計（差 = モデル − 正解）")
     for r in res["summaries"]:
         pct = f"{r['Diff_pct']:+.1f}%" if r["Diff_pct"] != "" else "-"
-        print(f"  {r['Model']}: {r['Images']} 枚, 正解 {r['TrueTotal']} 個 / モデル {r['PredTotal']} 個"
-              f"（差 {r['Diff']:+d} 個, {pct}）, {r['Seconds']} 秒")
+        print(f"  {r['Model']}: {r['Images']} 枚, 正解 {fmt_count(r['TrueTotal'])} 個 / モデル {r['PredTotal']} 個"
+              f"（差 {fmt_count(r['Diff'], True)} 個, {pct}）, {r['Seconds']} 秒")
         f = lambda k, unit="": f"{r[k]}{unit}" if r[k] != "" else "-"  # noqa: E731
         print(f"    RMSE {f('RMSE')} 個, RMSPE {f('RMSPE_pct', '%')}, 平均 PE {f('MeanPE_pct', '%')}, "
               f"PE の SD {f('SDPE_pct', '%')}, 傾き（切片 0）{f('Slope0')}, R²（切片 0）{f('R2_0')}")
         if r["PE_Images"] < r["Images"]:
             print(f"    正解が 0 個の画像 {r['Images'] - r['PE_Images']} 枚は RMSPE・平均 PE・PE の SD から除外")
-    print("PE = (正解 − モデル) / 正解（＋ は数え漏れ）。詳しくは README の④")
+    print("PE = (モデル − 正解) / 正解（＋ は数え過ぎ）。詳しくは README の④")
     if res["overlap"]:
         print(f"注意: 学習に使った画像が {len(res['overlap'])} 枚含まれています（その画像では実際より良い数字が出ます）")
     print(f"結果: {res['out_dir']}（evaluation.csv, evaluation_summary.csv, 輪郭の重ね画像）")

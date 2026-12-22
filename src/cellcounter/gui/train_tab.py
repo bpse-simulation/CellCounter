@@ -1,7 +1,7 @@
 """「学習」タブ：Cellpose の再学習（① 下書きを作る（任意）→ ② 学習用に整理 → ③ 学習 → ④ 評価）。
 
 各作業は解析と同じく子プロセス（worker.train_task_entry）で実行するので、GUI は固まらず、停止もできる。
-④ の評価は、学習しなくても単独で使える（正解付き画像のフォルダとモデルを選ぶだけ）。
+④ の評価は、学習しなくても単独で使える（評価する画像のフォルダとモデルを選ぶだけ）。
 """
 from __future__ import annotations
 
@@ -14,22 +14,23 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..config import TrainSettings
 from ..segmenter import default_cellpose_model
-from ..training import available_models, default_model_name, training_images
+from ..training import available_models, default_model_name, fmt_count, training_images
 from . import worker
+from .tables import ColumnFitter
 
 EVAL_COLUMNS = ["ファイル", "正解", "モデル", "差", "差 %", "比較モデル", "差", "差 %"]
 # 合計の下に並べる指標（列名、表の見出し、桁、説明）。値は各モデルの「モデル」「比較モデル」の列に出す
 EVAL_METRICS = [
     ("RMSE", "RMSE（個）", 2, "誤差の大きさ（個）。sqrt(平均((正解 − モデル)²))。大きな外れが強く効きます"),
-    ("RMSPE_pct", "RMSPE（%）", 2, "誤差の大きさ（%）。sqrt(平均(PE²))、PE = (正解 − モデル) / 正解"),
-    ("MeanPE_pct", "平均 PE（%）", 2, "系統的な偏り。PE の平均。＋ は数え漏れ（少なく数える）、− は数え過ぎの傾向"),
+    ("RMSPE_pct", "RMSPE（%）", 2, "誤差の大きさ（%）。sqrt(平均(PE²))、PE = (モデル − 正解) / 正解"),
+    ("MeanPE_pct", "平均 PE（%）", 2, "系統的な偏り。PE の平均。＋ は数え過ぎ、− は数え漏れ（少なく数える）の傾向"),
     ("SDPE_pct", "PE の SD（%）", 2, "画像間の安定性。PE の標準偏差（n で割る）。RMSPE² = 平均PE² + SD²"),
     ("Slope0", "傾き（切片 0）", 4, "系統的な偏り。横軸 正解・縦軸 モデルの、原点を通る直線の傾き。1 なら比例して一致、"
                                   "1 より大きいと数え過ぎ"),
@@ -56,6 +57,7 @@ class TrainTab(QWidget):
         self.task = ""
         self.out_dir: Path | None = None
         self.eval_labels: list[str] = []
+        self.eval_csv_mode = False  # 正解を個数ファイルから取った（正解の重ね画像がない）
         self._build_ui()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
@@ -66,7 +68,7 @@ class TrainTab(QWidget):
         return self.proc is not None
 
     # ------------------------------------------------------------------ UI
-    def _path_row(self, folder=True, placeholder="", title="フォルダを選択"):
+    def _path_row(self, folder=True, placeholder="", title="フォルダを選択", filt="すべてのファイル (*)"):
         ed = QLineEdit()
         ed.setPlaceholderText(placeholder)
         w = QWidget()
@@ -79,7 +81,7 @@ class TrainTab(QWidget):
             if folder:
                 p = QFileDialog.getExistingDirectory(self, title, ed.text())
             else:
-                p, _ = QFileDialog.getOpenFileName(self, title, ed.text(), "すべてのファイル (*)")
+                p, _ = QFileDialog.getOpenFileName(self, title, ed.text(), filt)
             if p:
                 ed.setText(p)
 
@@ -185,8 +187,7 @@ class TrainTab(QWidget):
         self.train_list.setHorizontalHeaderLabels(["filenames", "# of masks"])
         self.train_list.verticalHeader().setVisible(False)
         self.train_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.train_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.train_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.train_list_cols = ColumnFitter(self.train_list)
         self.train_list.setFixedHeight(150)
         f3.addRow(self.lb_train_list)
         f3.addRow(self.train_list)
@@ -201,13 +202,24 @@ class TrainTab(QWidget):
         # ④ 評価
         g4 = QGroupBox("④ 評価する（学習しなくても使えます）")
         f4 = QFormLayout(g4)
-        f4.addRow(_hint("正解付きの画像をモデルで数え、正解の個数と並べます（「評価する」→ 右の表）。"
-                        "②のテスト用フォルダ（学習用フォルダ\\test）か、別に用意した評価用のフォルダ"
-                        "（画像と同じフォルダに <名前>_seg.npy または <名前>_masks.tif）を選びます。"
+        f4.addRow(_hint("画像をモデルで数え、正解の個数と並べます（「評価する」→ 右の表）。"
+                        "評価する画像のフォルダには、②のテスト用フォルダ（学習用フォルダ\\test）か、別に用意した"
+                        "評価用のフォルダを選びます。正解は、画像と同じフォルダの <名前>_seg.npy / <名前>_masks.tif か、"
+                        "下の「正解の個数」の CSV（輪郭がなく、画像ごとの個数だけがあるとき。フォルダは画像だけで可）。"
                         "③の学習用フォルダの画像と同じ画像が混ざっていれば、警告が出ます。"
                         "表の合計の下に RMSE・RMSPE・平均 PE・PE の SD・傾き・R² が出ます（合否の判定はしません）。"))
-        self.ed_ev_dir, row = self._path_row(title="正解付き画像のフォルダを選択")
-        f4.addRow("正解付きフォルダ", row)
+        self.ed_ev_dir, row = self._path_row(title="評価する画像のフォルダを選択")
+        self.ed_ev_dir.setToolTip("評価する画像のフォルダ（直下の画像を使います）。正解は、同じフォルダの "
+                                  "<名前>_seg.npy / <名前>_masks.tif か、「正解の個数」の CSV。結果はこのフォルダの evaluation に保存")
+        f4.addRow("評価する画像のフォルダ", row)
+        self.ed_ev_csv, row = self._path_row(folder=False, title="正解の個数のファイル（CSV）を選択",
+                                             filt="CSV (*.csv *.txt *.tsv);;すべてのファイル (*)")
+        self.ed_ev_csv.setPlaceholderText("空欄 = 輪郭のファイル（_seg.npy / _masks.tif）から数える")
+        self.ed_ev_csv.setToolTip("画像ごとの細胞の個数を書いた CSV（1 行目は見出し。1 列目 = 画像のファイル名、"
+                                  "2 列目 = 個数。見出しが file / 画像 / ファイル名、count / 個数 / 細胞数 などなら列の順は自由）。"
+                                  "指定すると、輪郭のファイルがあっても、この個数を正解にします。Excel では"
+                                  "「CSV UTF-8」か「CSV（コンマ区切り）」で保存します")
+        f4.addRow("正解の個数（任意）", row)
         self.ed_ev_model, row = self._path_row(folder=False, title="モデルを選択")
         self.ed_ev_model.setPlaceholderText("空欄 = Cellpose の既定のモデル／モデルの名前かパス")
         f4.addRow("モデル", row)
@@ -228,8 +240,7 @@ class TrainTab(QWidget):
         scroll = QScrollArea()
         scroll.setWidget(panel)
         scroll.setWidgetResizable(True)
-        scroll.setMinimumWidth(420)
-        scroll.setMaximumWidth(520)
+        scroll.setMinimumWidth(380)
 
         # 右：評価の表とログ
         self.table = QTableWidget(0, len(EVAL_COLUMNS))
@@ -237,9 +248,8 @@ class TrainTab(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.verticalHeader().setVisible(False)
-        hh = self.table.horizontalHeader()
-        hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        # 列の幅は見出しの境目をドラッグで変えられる（gui/tables.py）
+        self.eval_cols = ColumnFitter(self.table)
         self.table.doubleClicked.connect(self._open_overlay)
         self.table.setToolTip("ダブルクリックで、その画像の輪郭の重ね画像を開きます")
         self.lb_eval = QLabel("④の評価結果がここに表示されます（差 = モデル − 正解）")
@@ -270,11 +280,15 @@ class TrainTab(QWidget):
         bottom.addWidget(self.btn_open)
         bottom.addWidget(self.btn_stop)
 
-        body = QHBoxLayout()
+        # 左の設定と右の表・ログの境目もドラッグで動かせる
+        body = QSplitter(Qt.Orientation.Horizontal)
         body.addWidget(scroll)
-        body.addWidget(right, 1)
+        body.addWidget(right)
+        body.setChildrenCollapsible(False)
+        body.setStretchFactor(1, 1)
+        body.setSizes([520, 760])
         root = QVBoxLayout(self)
-        root.addLayout(body, 1)
+        root.addWidget(body, 1)
         root.addLayout(bottom)
         self._set_compare_columns(False)
 
@@ -315,6 +329,7 @@ class TrainTab(QWidget):
             it.setData(Qt.ItemDataRole.DisplayRole, n)
             it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.train_list.setItem(i, 1, it)
+        self.train_list_cols.fit()  # 手で幅を変えていなければ内容に合わせる
         total = sum(n for _, n in rows)
         n_test = len(list((Path(d) / "test").glob("*_masks.tif"))) if d and (Path(d) / "test").is_dir() else 0
         self.lb_train_list.setText(f"学習に使う画像: {len(rows)} 枚（輪郭 {total} 個）／テスト用 {n_test} 枚"
@@ -447,8 +462,12 @@ class TrainTab(QWidget):
     def _evaluate(self):
         if not self._ready():
             return
-        d = self._need_dir(self.ed_ev_dir, "正解付きフォルダ")
+        d = self._need_dir(self.ed_ev_dir, "評価する画像のフォルダ")
         if d is None:
+            return
+        truth_csv = self.ed_ev_csv.text().strip()
+        if truth_csv and not Path(truth_csv).is_file():
+            QMessageBox.warning(self, "CellCounter", f"正解の個数のファイルがありません:\n{truth_csv}")
             return
         from ..segmenter import resolve_model
         from ..training import EVAL_DIR, model_label
@@ -468,13 +487,14 @@ class TrainTab(QWidget):
         self.table.setHorizontalHeaderItem(2, QTableWidgetItem(self.eval_labels[0]))
         if len(models) > 1:
             self.table.setHorizontalHeaderItem(5, QTableWidgetItem(self.eval_labels[1]))
+        self.eval_cols.fit(force=True)
         self.lb_eval.setTextFormat(Qt.TextFormat.PlainText)
         self.lb_eval.setText("評価中…（差 = モデル − 正解）")
         self.log(f"④ 評価を開始: {', '.join(self.eval_labels)}")
         # ③の学習用フォルダの画像（学習に使った画像）が評価用に混ざっていないかも調べる
         train_dirs = [t for t in [self.ed_tr_dir.text().strip()] if t]
         self._run("evaluate", {"settings": self._settings_dict(), "test_dir": str(d), "models": models,
-                               "train_dirs": train_dirs},
+                               "train_dirs": train_dirs, "truth_csv": truth_csv},
                   "評価中…", d / EVAL_DIR)
 
     def _stop(self):
@@ -598,11 +618,12 @@ class TrainTab(QWidget):
     def _add_eval_row(self, r: dict):
         k = self.eval_labels.index(r["Model"]) if r["Model"] in self.eval_labels else 0
         i = self._row_for(r["FileName"])
-        self._set(i, 1, r["TrueCount"])
+        self._set(i, 1, r["TrueCount"] if isinstance(r["TrueCount"], int) else round(r["TrueCount"], 2))
         base = 2 if k == 0 else 5
         self._set(i, base, r["PredCount"])
-        self._set(i, base + 1, f"{r['Diff']:+d}")
+        self._set(i, base + 1, fmt_count(r["Diff"], True))
         self._set(i, base + 2, f"{r['Diff_pct']:+.1f}" if r["Diff_pct"] != "" else "-")
+        self.eval_cols.fit()
 
     def _show_eval_summary(self, r: dict):
         sums = r["summaries"]
@@ -611,11 +632,12 @@ class TrainTab(QWidget):
         i = self.table.rowCount()
         self.table.insertRow(i)
         self._set(i, 0, "合計", bold=True)
-        self._set(i, 1, sums[0]["TrueTotal"], bold=True)
+        self._set(i, 1, sums[0]["TrueTotal"] if isinstance(sums[0]["TrueTotal"], int)
+                  else round(sums[0]["TrueTotal"], 2), bold=True)
         for k, s in enumerate(sums[:2]):
             base = 2 if k == 0 else 5
             self._set(i, base, s["PredTotal"], bold=True)
-            self._set(i, base + 1, f"{s['Diff']:+d}", bold=True)
+            self._set(i, base + 1, fmt_count(s["Diff"], True), bold=True)
             self._set(i, base + 2, f"{s['Diff_pct']:+.1f}" if s["Diff_pct"] != "" else "-", bold=True)
         for key, title, digits, tip in EVAL_METRICS:
             i = self.table.rowCount()
@@ -628,17 +650,24 @@ class TrainTab(QWidget):
                 item = self.table.item(i, 2 if k == 0 else 5)
                 item.setToolTip(tip)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        parts =[f"{s['Model']}: 正解 {s['TrueTotal']} 個に対して {s['PredTotal']} 個"
-                 f"（差 {s['Diff']:+d} 個" + (f", {s['Diff_pct']:+.1f}%" if s["Diff_pct"] != "" else "")
+        self.eval_cols.fit()
+        parts = [f"{s['Model']}: 正解 {fmt_count(s['TrueTotal'])} 個に対して {s['PredTotal']} 個"
+                 f"（差 {fmt_count(s['Diff'], True)} 個" + (f", {s['Diff_pct']:+.1f}%" if s["Diff_pct"] != "" else "")
                  + (f", 画像ごとの差の平均 {s['MeanAbsDiff_pct']}%" if s["MeanAbsDiff_pct"] != "" else "")
                  + f"）{s['Seconds']} 秒" for s in sums]
         text = "　".join(parts)
+        csv_mode = self.eval_csv_mode = r.get("truth_source") == "csv"
+        if csv_mode:
+            text += "\n正解 = 個数ファイルの個数（正解の重ね画像はありません）"
         if r["skipped"]:
-            text += f"\n正解がない（または下書きのまま）ため対象外: {len(r['skipped'])} 枚"
+            text += (f"\n個数ファイルに行がないため対象外: {len(r['skipped'])} 枚" if csv_mode
+                     else f"\n正解がない（または下書きのまま）ため対象外: {len(r['skipped'])} 枚")
+        if r.get("csv_extra"):
+            text += f"\n個数ファイルにあるのに画像がない行: {len(r['csv_extra'])} 行（ログに名前）"
         n0 = sums[0]["Images"] - sums[0].get("PE_Images", sums[0]["Images"])
         if n0:
             text += f"\n正解が 0 個の画像 {n0} 枚は、RMSPE・平均 PE・PE の SD から除きました"
-        text += ("\n差 = モデル − 正解（＋ は数え過ぎ、− は数え漏れ）。PE = (正解 − モデル) / 正解（＋ は数え漏れ）。"
+        text += ("\n差 = モデル − 正解（＋ は数え過ぎ、− は数え漏れ）。PE = 差 / 正解（＋ は数え過ぎ）。"
                  "指標の意味は名前にマウスを重ねると出ます。画像の行をダブルクリックで輪郭の重ね画像を開きます")
         ov = r.get("overlap") or []
         if ov:  # 学習に使った画像が評価用に混ざっている：表の上に赤字で知らせる
@@ -663,7 +692,7 @@ class TrainTab(QWidget):
 
         col = index.column()
         label = self.eval_labels[1] if col >= 5 and len(self.eval_labels) > 1 else (
-            self.eval_labels[0] if self.eval_labels and col >= 2 else None)
+            self.eval_labels[0] if self.eval_labels and (col >= 2 or self.eval_csv_mode) else None)
         stem = Path(name).stem
         p = self.out_dir / (f"{stem}__{_safe(label)}.png" if label else f"{stem}__truth.png")
         if p.exists():
