@@ -1,0 +1,4 @@
+
+自分で入れる場合は、python.org から Python 3.12 を入れてください（インストール時に「py launcher」も入れる）。
+  https://www.python.org/downloads/windows/
+そのあと、もう一度 setup.bat をダブルクリックしてください。

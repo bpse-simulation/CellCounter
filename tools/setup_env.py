@@ -32,6 +32,7 @@ VENV = ROOT / ".venv"
 PIN_FILE = ROOT / "python_path.txt"
 SUPPORTED = ((3, 10), (3, 11), (3, 12), (3, 13))    # PyTorch・Cellpose が対応する Python
 PREFERRED = (3, 12)
+NO_BASE_PYTHON = 3    # 終了コード：.venv を作るための Python がない（setup.bat が uv で用意するか聞く）
 CUDA_INDEX = "https://download.pytorch.org/whl/cu126"  # CUDA 12.6 版（Cellpose 4.2 で動作確認済み）
 AMD_GUIDE = ("https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/"
              "windows/install-pytorch.html")
@@ -328,10 +329,7 @@ def create_or_complete_venv(r: Runner, cpu: bool, repair: bool = False) -> int:
     else:
         base_py = find_base_python()
         if base_py is None:
-            say("新しい環境を作るための Python（3.10〜3.13）が見つかりません。")
-            say("python.org から Python 3.12 を入れてから（「py launcher」も入れる）、もう一度 setup.bat を実行してください。")
-            say("  https://www.python.org/downloads/windows/")
-            return 1
+            return NO_BASE_PYTHON   # 案内と uv での用意は setup.bat が行う
         base = base_py
     gpu_txt = ", ".join(names) or "不明"
     plan_torch = {"nvidia": "CUDA 版（NVIDIA の GPU を使う）", "amd": "CPU 版（AMD の GPU は下の案内を参照）",

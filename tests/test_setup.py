@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -111,6 +112,27 @@ def test_pinned_python(monkeypatch):
         assert rc == 0 and r.ran == [] and created == []
         rc, r, created = _setup(monkeypatch, d, [], pin="C:/broken/python.exe")
         assert rc == 1 and r.ran == [] and created == []
+
+
+def test_no_base_python_tells_setup_bat(monkeypatch):
+    """.venv を作る Python がなければ、何も聞かず、実行せず、専用の終了コードを返す（setup.bat が uv を案内する）。"""
+    with tempfile.TemporaryDirectory() as d:
+        monkeypatch.setattr(se, "VENV", Path(d) / ".venv")
+        monkeypatch.setattr(se, "find_base_python", lambda: None)
+        monkeypatch.setattr(se, "gpu_names", lambda: [])
+        monkeypatch.setattr(se, "has_nvidia_smi", lambda: False)
+        r = FakeRunner(True)
+        assert se.create_or_complete_venv(r, cpu=False) == se.NO_BASE_PYTHON == 3
+        assert r.asked == [] and r.ran == []
+
+
+def test_setup_bat_is_ascii_and_texts_exist():
+    """setup.bat に日本語を書くと cmd が行を読み違えることがあるので、案内は tools/setup_text に置く。"""
+    root = Path(se.__file__).resolve().parent
+    bat = (root.parent / "setup.bat").read_bytes()
+    assert bat.isascii()
+    names = re.findall(r"%TEXT%\\(\w+\.txt)", bat.decode("ascii"))
+    assert names and all((root / "setup_text" / n).is_file() for n in names)
 
 
 def test_pip_plan_and_gpu_kind():

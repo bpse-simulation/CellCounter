@@ -40,7 +40,7 @@ v1 は C# の GUI から **画像 1 枚ごとに Python を起動し、毎回 Ce
 - CellCounter.bat と同じ順（下記）に Python を探し、**Cellpose と PySide6 が揃っていれば**「すでに使える環境があります」と表示して終わります（GPU の種類は問いません）。
 - Cellpose はあるが PySide6 がない環境を見つけたときは、新しく作らずに「この環境に PySide6 だけを追加しますか？」と聞きます（PyTorch・Cellpose には触りません）。
 - どれもなければ、内容を表示して確認してから、**CellCounter フォルダの中に `.venv` を作り**、必要なものを入れます。NVIDIA の GPU があれば CUDA 版の PyTorch を入れます。ダウンロードは数百 MB〜3 GB、数分〜数十分かかります。ほかの Python や conda の環境には何も入れません。
-- 新しく作るには Python 3.10〜3.13（3.12 を推奨）が必要です。ない場合は [python.org](https://www.python.org/downloads/windows/) から入れてください（「py launcher」も入れる）。
+- 新しく作るには Python 3.10〜3.13 が必要です。ない場合は、確認してから [uv](https://docs.astral.sh/uv/) で Python 3.12 を用意します（uv がなければ `%USERPROFILE%\.local\bin` に入れます。PATH やほかの Python は変えません）。uv を使うのはここだけで、Cellpose などは pip で入れます。uv を使わない場合や、ネットワークの制限で失敗した場合は、[python.org](https://www.python.org/downloads/windows/) から Python 3.12 を入れてください（「py launcher」も入れる）。
 
 | コマンド（コマンドプロンプトで実行） | 内容 |
 |---|---|
@@ -243,6 +243,7 @@ CellCounter/
 ├── CellCounter.bat          GUI ランチャー
 ├── setup.bat                環境づくり（処理本体は tools/setup_env.py）
 ├── tools/setup_env.py       使える Python の探索・.venv の作成
+├── tools/setup_text/        setup.bat が表示する案内文
 ├── pyproject.toml
 ├── src/cellcounter/
 │   ├── analysis.py          境界除去・計測・輪郭・オーバーレイ（numpy のみ）

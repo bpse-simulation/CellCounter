@@ -1,0 +1,5 @@
+
+uv という Python の管理ツールを使って、Python 3.12 を自動で用意できます。
+  - uv がなければ、公式サイト（astral.sh）から入れる（ユーザーフォルダの .local\bin）
+  - Python 3.12 を uv の専用フォルダに入れる（すでにあれば、それを使う）
+  - ほかの Python・conda の環境・PATH は変えない
